@@ -6,6 +6,7 @@ Each release of Foldmate gets a tag here with the exact source it was built from
 
 | Tag | Foldmate version | Source commit |
 |---|---|---|
+| `v1.1.76-r2` | 1.1.76, adds the local web server | `b91442096a3f4de2e4406c4a56e6332d99d8be99` |
 | `v1.1.76` | 1.1.76 (released 2026-12-08) | `b91442096a3f4de2e4406c4a56e6332d99d8be99` |
 
 `MANIFEST.sha256` lists the SHA-256 of every file in the tag.
@@ -16,6 +17,11 @@ Each release of Foldmate gets a tag here with the exact source it was built from
 - `secure_store.py`: how the profile (chats, settings, memories) is encrypted on disk, with its key held by Windows DPAPI.
 - `profile_storage.py`: where profiles live and how they are opened.
 - `api_keys.py`, `domain_vault.py`: how cloud API keys and site sign-ins are stored.
+
+**Who can reach the app on your computer**
+- `run.py`: starts the app's server on 127.0.0.1 only and makes the launch key, kept on disk under Windows DPAPI.
+- `launch.py`: opens the app window with that key.
+- `web.py`: the local web server. It answers only requests addressed to 127.0.0.1, trades the launch key once for a strict session cookie and a CSRF token (the key then changes); API calls need the cookie, and every change also needs the CSRF token and the app's own origin. It also holds the app's other routes.
 
 **What leaves your computer**
 - `lockdown.py`: Lockdown. While it's on, Foldmate opens no connection off this computer: web research, downloads, connectors, cloud models and update checks are refused, and commands that act as you are paused.
@@ -43,7 +49,7 @@ The `tests/` folder holds the security and unit tests for these modules. They im
 
 ## What is not here
 
-The user interface, model engines, the Imagine and Code features, and the build and release tooling. Not yet here: the local web server (`web.py`), which answers only on 127.0.0.1 and checks the launch key on every request; it holds the whole app's routes, so it will come as its own extract. Private signing keys are never in source.
+The user interface, model engines, the Imagine and Code features, and the build and release tooling. Private signing keys are never in source.
 
 ## Reporting a vulnerability
 
