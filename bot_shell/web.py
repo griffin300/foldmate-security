@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import math
 import secrets
+import shutil
 import sqlite3
 import sys
+import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,9 +28,11 @@ from starlette.background import BackgroundTask
 
 from app.domains.policy import ConnectorError
 from app.model_hub.protocol import HubError
-from bot_shell import browser_pause, pc_thinking
+from bot_shell import browser_pause, pc_thinking, refusals
+from bot_shell import sight as sight_module
 from bot_shell import reply_shape  # 833/835: what a finished reply shows of its structured output.
 from bot_shell import (
+    account_plan,
     agents,
     agents_web,
     approval_modes,
@@ -35,6 +40,7 @@ from bot_shell import (
     auto_review,
     auto_titles,
     automation_chat,
+    automations,
     bot_copy,
     bot_looks,
     browser_view_web,
@@ -44,6 +50,7 @@ from bot_shell import (
     canvas_web,
     code_run,
     code_terminal,
+    code_undo,
     characters,
     characters_web,
     chat_files,
@@ -57,16 +64,20 @@ from bot_shell import (
     chat_export_all,
     chat_import,
     chat_presets,
+    chat_rank,
     chat_reference,
     chat_schema,
     chat_thinking,
     chat_web,
     code_cloud,
     code_goal,
+    code_goal_check,
     code_local,
+    command_admin,
     command_log,
     compact_ahead,
     command_rules_web,
+    command_view_web,
     container_engine,
     default_bot,
     desktop_timeline,
@@ -74,6 +85,7 @@ from bot_shell import (
     disk_floor,
     domain_web,
     engine_idle,
+    engine_keeper,
     folder_talk,
     folders,
     google_drive,
@@ -81,12 +93,18 @@ from bot_shell import (
     i18n,
     imagine_chat,
     job_followup,
+    keep_awake,
+    kept_drafts,
     links,
+    late_re,
     lockdown,
     locks,
     locks_web,
+    loopback_http,
     mail_tools,
     model_alias,
+    model_feed,
+    model_hub_client,
     imagine_storage,
     model_import,
     models_folder,
@@ -96,9 +114,11 @@ from bot_shell import (
     office_live,
     ollama_models,
     code_mode,
-    opencode_commands,
+    kept_reply,
+    late_titles,
     opencode_host,
     pc_test,
+    picture_offer,
     pc_undo,
     pipeline_tools,
     preview_web,
@@ -108,6 +128,7 @@ from bot_shell import (
     project_folders,
     project_open,
     prompt_warm,
+    ranges,
     reasoning,
     recovery_access,
     remote_control,
@@ -117,11 +138,15 @@ from bot_shell import (
     saved_messages,
     saved_prompts,
     scan_chat,
+    scene_fix,
     screen_share,
+    screen_work,
+    scan_world_web,
     screenshot_web,
     shared_memory,
     skills,
     speakers,
+    take_back,
     team_brief,
     temporary_chats,
     timers,
@@ -141,27 +166,27 @@ from bot_shell import (
 from bot_shell import documents as documents_module
 from bot_shell import imagine_speak
 from bot_shell import image_artifacts
-from bot_shell import body_limits, imagine_photo, imagine_studio, imagine_voices
+from bot_shell import body_limits, imagine_characters, imagine_phonon, imagine_photo, imagine_speech_server, imagine_studio, imagine_voices
 from bot_shell import camera_reactions, phone_live_camera, watch_together
 from bot_shell import folder_picker as pickers
 from bot_shell import fusion as fusion_module
 from bot_shell import system_monitor
-from bot_shell.activity import Activity
+from bot_shell.activity import SPECIALISTS, Activity
 from bot_shell.agents_web import SAVE_BODY as AGENT_SAVE
 from bot_shell.analysis_tools import AnalysisTools
 from bot_shell.automations_web import SAVE_BODY as AUTOMATION_SAVE
-from bot_shell.cloud_models import CloudError, CloudModels, CloudVault
-from bot_shell.cloud_models import fail as cloud_fail
+from bot_shell.cloud_models import CloudError, CloudModel, CloudModels, CloudVault, attachments_refused
 from bot_shell.coding_service import NAMES as CODER_NAMES
 from bot_shell.coding_service import CodingService
 from bot_shell import context as context_index
-from bot_shell.context import ContextError
+from bot_shell.context import APPROVAL_WAIT, ContextError
+from bot_shell.context import budget as context_budget
 from bot_shell.decision_service import Decisions
 from bot_shell.desktop import LAYOUT
 from bot_shell.desktop_service import COMMAND_TOOLS as DESKTOP_COMMANDS
 from bot_shell.desktop_service import HAND_OVER_SWEEP, TASK_NOT_OFFERED, Desktop
 from bot_shell.desktop_service import NAMES as DESKTOP_NAMES
-from bot_shell.developer_api import DeveloperApi, jit_choice
+from bot_shell.developer_api import DeveloperApi, find_model, jit_choice
 from bot_shell.developer_api import settings as saved_developer_settings
 from bot_shell.dictation import DECODE_LIMIT as DICTATION_DECODE_FILE
 from bot_shell.dictation import MAX_WAV as DICTATION_WAV
@@ -170,9 +195,10 @@ from bot_shell.documents import with_counts as with_document_counts
 from bot_shell.domain_service import Domains
 from bot_shell.embeddings_service import Embeddings
 from bot_shell.image_artifacts import MADE_TITLE, PICTURE_TITLE, SHOWN_TITLE, ImageArtifacts, identity
+from bot_shell.lazy_routes import LazyAPIRoute
 from bot_shell.lifecycle import Lifecycle
-from bot_shell.manager import Manager, ModelFailure, draft_reply, lean_context
-from bot_shell.message_queue import MessageQueue
+from bot_shell.manager import NOTHING_CHANGED, Manager, ModelFailure, draft_reply, lean_context
+from bot_shell.message_queue import FIRST_MODEL, MessageQueue
 from bot_shell.model_controls import (
     RETRY_WITHOUT,
     AutoloadUnavailable,
@@ -190,20 +216,22 @@ from bot_shell.native_api import NativeModels, NativeResearch
 from bot_shell.native_chat import NativeChats
 from bot_shell.opencode_host import VERSION as OPENCODE_VERSION
 from bot_shell.owned_task import all_steps, finish
+from bot_shell import page_files, start_gc
+from bot_shell import imagine_queue, tray, work_notice
 from bot_shell.recovery import Recovery
 from bot_shell.remote_access import Gateway, RemoteStore, usable_bots
-from bot_shell.retention import Retention
+from bot_shell.retention import Retention, on_thread_gone
 from bot_shell.router import PROMPT_ALLOWANCE, InferenceQueue, Router, browser_tools
 from bot_shell.secure_store import EncryptedStore, StorageQuotaError, StorageWriteError
 from bot_shell.skills_web import IMPORT_BODY as SKILL_IMPORT
 from bot_shell.skills_web import SAVE_BODY as SKILL_SAVE
-from bot_shell.startup import Startup, model_label
+from bot_shell.startup import Startup, last_label
 from bot_shell.store import DEFERRED, StateError, Store, encode
 from bot_shell.version import RELEASE
 from bot_shell.wallet import Wallet
 from bot_shell.wallet_tools import WalletTools
 from local_llama import hardware as local_hardware
-from local_llama import model_fit, monitor, runtimes
+from local_llama import load_estimate, model_fit, monitor, old_chats, runtimes, sensors
 from local_llama import options as warm_options
 from local_llama import runtime as local_runtime
 
@@ -214,7 +242,29 @@ ORIGIN = f"http://127.0.0.1:{PORT}"
 # itself through Continue, at most this many times for one message; 1.1.40 did it only from a page that had the chat open.
 COMPANION_FINISHES = 3
 STEER_LOOK = 0.3  # 1.1.40: how often a waiting steer looks whether the reply is writing its words (steer_watch).
-CHAT_LOCKED = "This chat is locked. Type the lock password to open it."  # As locks.Locks.refusal words it.
+CHAT_LOCKED = "This chat is locked. Type the password for your chats to open it."  # As locks.Locks.refusal words it.
+BROWSER_APPROVAL_SECONDS = 1800  # 1.1.77: how long the browser service keeps an approval (app/browser/approvals.py).
+BROWSER_CLOSE_WAIT = 3.0  # 1.1.77: seconds a chat's deletion waits for its browser sessions to close, all together.
+# 1.1.77: POSTs that only look something up for the person, wait on a file dialog or fetch Foldmate's own update or Microsoft's
+# runtime (held open until all of it is here): they change no chat, bot or setting and ask the model nothing, so a model load never waits for
+# one (require_idle). Backup and recovery still do.
+LOOKUPS = frozenset(
+    {
+        "/api/model-hub/search",
+        "/api/model-hub/readme",
+        "/api/model-hub/inspect",
+        "/api/pick-folder",
+        "/api/models/import/pick",
+        "/api/chats/import/pick",
+        "/api/notebooks/pick-folder",
+        "/api/imagine/video/pick",
+        "/api/runtimes/check",
+        "/api/runtimes/vc-runtime/install",
+        "/api/updates/check",
+        "/api/updates/download",
+    }
+)
+AGENTS_TOAST = "imagine-agents"  # 1.1.77: the waiting outside agents' notification, where a chat's has its id (no chat has this one).
 PHONE_RETRY_SECONDS = 20  # 1.1.21: a phone listener that isn't running is started again this often (keep_phone_listener).
 # macOS (Mac step 3, batch 295): Windows-only features stay off there. Tests patch this.
 PLATFORM = sys.platform
@@ -246,6 +296,17 @@ RUNNING_WEB = {"search_web": ("query",), "deep_research": ("question", "query"),
 STOPPED_AFTER_ACTION = (
     "Stopped. An action had already been sent; check its result before trying it again."
 )
+TOO_LARGE = i18n.text("app.request_too_large", "Request too large")  # 1.1.77: a body past its route's limit, in the page's language.
+# 1.1.77: a page or a window from before Foldmate was started again, and a change while a backup is open.
+SIGNED_OUT = i18n.text(
+    "error.signed_out", "This window is no longer connected to Foldmate. Close it, then open Foldmate from its shortcut."
+)
+BACKUP_OPEN = i18n.text("backup.busy", "Another backup or restore is still running. Finish or cancel it first.")
+BROWSER_SILENT = i18n.text(
+    "error.browser_silent",
+    "The private browser isn't answering, so nothing was done. Try again in a moment.",
+)
+TOO_LARGE = i18n.text("app.request_too_large", "Request too large")  # 1.1.77: a body past its route's limit, in the page's language.
 STOPPED_AFTER_ACTION_SAID = i18n.text(
     "notice.stopped_after_action",
     "Stopped. An action had already been sent; check its result before trying it again.",
@@ -271,6 +332,12 @@ HEADERS = {
 # for again each time ("no-cache"): the same file answers 304 with no body, so the window reuses what it already parsed
 # and compiled instead of 2.9 MB of script on every start. Pages (HTML) and every /api answer stay "no-store".
 STATIC_SUFFIXES = (".js", ".css", ".svg", ".png", ".webp", ".ico", ".woff2", ".webmanifest")
+
+
+class BrowserSilent(StateError):
+    """The private browser gave no answer (its service is down or restarting): nothing was decided there."""
+
+    code = "browser_silent"  # The page: a card it can't read then still has its Deny.
 
 
 def cacheable_asset(path: str) -> bool:
@@ -364,6 +431,9 @@ def create_app(
     startup: Startup | None = None,
     updates_home: Path | None = None,
     first_run: bool = False,
+    strata_arrival: bool = False,
+    voices_arrive: bool = False,
+    old_copies_go: bool = False,
     terms_gate: bool = False,
     analysis: AnalysisTools | None = None,
     checkers: Any = None,
@@ -372,6 +442,8 @@ def create_app(
     engine_auto_move: bool = False,
     kv_disk: Any = None,
     zen_reader: Any = None,
+    cloud_lists: bool = False,
+    cloud_public: Any = None,
     shell_key: str | None = None,
     sandbox: bool = False,
     questions: bool = False,
@@ -398,7 +470,10 @@ def create_app(
             + team_brief.tools(store)  # team_status: automations' conversations only (offered()).
             # 1.1.60: Blender on this PC (blender_connector.py): offered only while a pairing exists; the 3D view's
             # picture is held for this PC's own vision model, as a connected service's picture is.
-            + blender_connector.tools(store, hold=images.hold_service if images is not None else None)
+            + [
+                desktop.after_phone(tool) if desktop else tool
+                for tool in blender_connector.tools(store, hold=images.hold_service if images is not None else None)
+            ]
             + (coding.tools() if coding else []),
             coding.inference if coding else InferenceQueue(),
         )
@@ -411,7 +486,8 @@ def create_app(
     # Office on this PC (OFFICEXL): Excel through COM, offered only while the person's switch is on.
     # A host created again on the same manager (a restart) keeps its registration.
     if not any(tool.family == "office" for tool in router.tools.values()):
-        router.register_office(office_live.OfficeTools(store).tools())
+        office_tools = office_live.OfficeTools(store).tools()
+        router.register_office([desktop.after_phone(tool) for tool in office_tools] if desktop else office_tools)
     # Email (W560): mail_send and mail_draft, offered to a bot with Outlook or Gmail connected.
     # A host created again on the same manager keeps the registration, with this host's services.
     registered_mail = router.tools.get(mail_tools.SEND)
@@ -480,10 +556,32 @@ def create_app(
     manager.kv = kv_disk
     if models is not None:
         models.kv_disk = kv_disk
+    keeper: engine_keeper.EngineKeeper | None = None
     if models is not None:
         # Requests at once: every load tells the inference queue the slots and window, and with
         # several slots a model change waits for every running request (ModelControls.exclusive).
         models.inference = manager.router.inference
+        if hasattr(models, "ran"):  # A test's stand-in may be less than ModelControls.
+            # RECOVER (1.1.77): an engine that hangs, crashes or is ended is started again (engine_keeper.py).
+            keeper = models.keeper = engine_keeper.EngineKeeper(
+                models,
+                hands_off=lambda: bool(
+                    lifecycle.closing
+                    or (recovery is not None and recovery.busy)
+                    or ((testing := getattr(pc_tester, "task", None)) is not None and not testing.done())
+                ),
+            )
+            keeper.on_back = lambda: manager.context_manager.invalidate_usage()
+            keeper.changed = lambda: manager.live_signal.bump()
+            # GOODSTART (1.1.77): a picture for a model with Vision off turns it on, or its text goes along (sight.py).
+            manager.sight = sight_module.Sight(
+                models, library=lambda: library, engines=lambda: getattr(app.state, "runtimes", None), hands_off=keeper.hands_off
+            )
+            manager.sight.before = lambda: manager.context_manager.invalidate_usage()
+            manager.sight.changed = lambda: manager.live_signal.bump()
+            manager.sight.on = lambda: setattr(manager.model, "vision", True)  # Known before the next measure reads it.
+            if isinstance(getattr(models, "loaded_listeners", None), list):
+                models.loaded_listeners.append(manager.sight.loaded)
         sync = getattr(models, "sync_slots", None)
         if callable(sync):
             sync()  # A server already running with several slots shares from the start.
@@ -549,7 +647,6 @@ def create_app(
                 entry["cost"] = {"amount": amount, "currency": currency}
 
         coding.on_cost = opencode_cost
-        coding.on_commands = lambda project, commands: opencode_commands.save(store, project, commands)
     manager.model.generation_settings = saved_sampling(store)
     # Remembered per model; the options themselves come from the model's template. A chat's own
     # level (chat_thinking.py, 1.1.8) wins while the loaded model offers it; without one this is
@@ -604,6 +701,8 @@ def create_app(
         screen.agent_lock = lambda: desktop.helper_lock
         screen.agent_mark = lambda: desktop.input_mark
         screen.on_release = desktop.handed_back
+        screen.agent_yield = desktop.yield_to_phone  # TEXTBAR (1.1.77): a take stops the agent at once.
+        screen.agent_resume = lambda: desktop.set_yield(False)
         # Updates numbered above any the last run sent (at most 100 a second; 1.1.13, W595): a phone whose screen
         # stayed open while Foldmate restarted acks only numbers above the newest it drew, so a run that counted
         # from 0 again was never acked, and its stream stopped once its window filled.
@@ -619,9 +718,11 @@ def create_app(
             manager.cloud is not None and manager.cloud.is_cloud(thread)
         )
         manager.on_images_used = desktop.acknowledge_images
+        manager.calls_coming = desktop.expect_command  # WARMSHELL: a PowerShell ready while a command is written.
         manager.job_notice = desktop.job_notice  # A finished PC job's data line (FOLDMATE_JOB_NOTICE).
         manager.work_facts = desktop.work_facts  # WORKSTATE: a desktop call's facts for the note (FOLDMATE_WORK_STATE).
         desktop.describer = manager.describe_controls  # desktop_describe (FOLDMATE_DESCRIBE).
+        desktop.command_views.changed = manager.mark_stored  # PSVIEW: a command's row appears, and goes, at once.
     if library:
         with store.db() as db:
             row = db.execute(
@@ -634,6 +735,7 @@ def create_app(
         library.tor = (
             {"tor": True, "direct": False}.get(row[0], True) if row else downloads_through_tor
         )
+        model_hub_client.tor_chosen = lambda: library.tor
     if domains is not None:
         # MCP container packages follow the model-download switch (Tor or direct).
         domains.programs.images().tor = (lambda: library.tor) if library else (lambda: True)
@@ -703,6 +805,7 @@ def create_app(
         coding.on_retry = activity.retry
         coding.on_compaction = activity.compacting
         coding.on_thinking = activity.thinking  # Its model thinking (W561).
+        coding.on_getting = activity.getting  # OpenCode itself on its way, under a first task (1.1.77).
     if desktop is not None:  # PCWAIT: a desktop step waiting while the person uses this PC, in the activity line.
         desktop.on_waiting = activity.waiting_for_person
     if domains:
@@ -734,33 +837,53 @@ def create_app(
         # Managed PC command jobs are lifecycle work too: Lock & stop cancels and drains them.
         desktop.command_jobs.workers = lifecycle.workers
     mutations: set[asyncio.Task[Any]] = set()
+    lookups: set[asyncio.Task[Any]] = set()  # Those of them that only look something up (LOOKUPS).
     recovery_only = bool(recovery and recovery.recovery_only)
     phone_app: FastAPI | None = None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if isinstance(store, EncryptedStore):
+            retention.sweep_unfinished()
         with store.maintenance() if isinstance(store, EncryptedStore) else nullcontext():
-            store.recover()
+            kept = kept_reply.of(store)  # The answers a sudden end cut off.
+            store.recover(kept.take() if kept is not None else None)
+            if kept is not None:
+                kept.clear()
             with store.db() as db:  # A temporary chat a crash left behind (TEMPCHAT).
                 temporary_chats.drop_all(db)
                 chat_web.drop_unfinished_copies(db)  # And a copy a stop left half made (B1137-39).
             message_queue.recover()
             if intrinsic_history:
                 history.enable_existing(store)
-            retention.cleanup()
+            with contextlib.suppress(Exception):  # Tried again at the next delete or start; it never stops this one.
+                retention.cleanup()
+            if not recovery_only:
+                with contextlib.suppress(Exception):  # What bots deleted before 1.1.77 left; never blocks a start.
+                    retention.forget_left_behind()
         timers.watch_all(store)  # 1.1.39: a countdown still running waits for its deadline again (timers.py).
         companion_ledger.drop_locks(store)  # 1.1.40: the ledger and memory locks are gone; their saved rows too.
         await lifecycle.resume_browser_cleanup()
+        if model_feed.FEED is not None:  # The model list, read beside this start (run.serve), before anything is answered.
+            await model_feed.FEED.finish()
         if coding is not None:
             # OpenCode on this PC: a session folder left by a crash is plain text; its last
             # sealed state is in the checkpoint (native_coder.py, Inspector's 231 note 1).
             from bot_shell import native_coder
 
             await asyncio.to_thread(native_coder.sweep)
+        worlds = getattr(app.state, "scan_worlds", None)
+        if worlds is not None:
+            worlds.sweep()  # And the photos of a capture whose photo-real world a crash cut short (scan_worlds.py).
         if library:
             library.recover()
+        if models is not None and not recovery_only:
+            with contextlib.suppress(Exception):  # Only so that 1.1.76 can read them, should the person go back to it.
+                await asyncio.to_thread(models.heal_saved)
         if recovery:
             recovery.start_reaper()
+        if getattr(app.state, "imagine", None) is not None:
+            await asyncio.to_thread(app.state.imagine.sweep_runs)  # 1.1.77: pictures a crash left in a run's work folder.
         draft_reaper = asyncio.create_task(domains.reap()) if domains else None
         # Delete chats automatically (EXPIRE): off unless the person picks a number of days.
         chat_expirer = (
@@ -776,19 +899,49 @@ def create_app(
             agent_runner.start()  # Agents' tasks run only while this host runs (agents_web.py).
         if update_checker is not None:
             update_checker.start()  # Only when this build has an update channel (updates.py).
+        if model_feed.FEED is not None and not recovery_only:
+            model_feed.FEED.start()  # The signed model list looks for a newer one, as the update check does.
+        if cloud_keeper is not None:
+            cloud_keeper.start()  # Each set-up cloud provider's models, once a day (cloud_lists.py).
+        if account_keeper is not None:
+            account_keeper.start()  # The plan once a day, and sign-outs still to be told (foldmate_account_web.py).
+        # 1.1.77: the other doors a person turned on open while the window does (each is a server of its own, and the
+        # window waited for all of them).
+        doors: list[Callable[[], Awaitable[Any]]] = []
+        leaving = False
         if first_runner is not None:
             first_runner.start()  # Decides once; works only on a fresh profile (first_run.py).
+        if strata_arriving is not None:
+            strata_arriving.start()  # Strata comes and stays current by itself, a while from now (strata_arrival.py).
+        if card_engine_arriving is not None:
+            card_engine_arriving.start()  # And llama.cpp's CUDA engine on an NVIDIA card (card_engine.py).
+        if cloud_lists and not recovery_only and getattr(app.state, "cloud_lists", None) is not None:
+            # 1.1.77: Imagine's cloud models keep themselves current (imagine_cloud_live.py): some 20 seconds after the
+            # window is up, in the background, then once a day. No start and no request waits for it.
+            app.state.cloud_lists.start()
+        if not recovery_only and (late := getattr(getattr(app.state, "imagine", None), "late", None)) is not None:
+            late.start()  # Imagine's cloud jobs that were still being made when Foldmate closed (imagine_late.py).
+        if cloud_lists and not recovery_only:  # The packaged app's start, as above; a test compiles what it uses.
+            late_re.warm_later()  # The long word lists no start needs (late_re.py).
+        if voices_arrive and not recovery_only and getattr(app.state, "own_voices", None) is not None:
+            app.state.own_voices.start()  # Foldmate's own voices: from the installer, or fetched beside the work (voice_default.py).
+        # What 1.1.76 left on the drive through Strata (old_chats.py): the installed host alone.
+        old_copies = asyncio.create_task(old_chats.clear(local_runtime.WORK)) if old_copies_go and not recovery_only else None
+        trash_expirer = None
+        if not recovery_only and getattr(app.state, "imagine", None) is not None:
+            from bot_shell import imagine_trash
+
+            trash_expirer = asyncio.create_task(imagine_trash.expire_later(app.state.imagine))
+        import_leftovers = (  # Copies an import left when the PC stopped in its middle: removed in the background.
+            asyncio.create_task(asyncio.to_thread(lambda: model_import.clear_leftovers(models_folder.homes(store))))
+            if imports is not None and not recovery_only
+            else None
+        )
         if developer is not None and developer.view()["enabled"]:
-            try:
-                await developer.start()
-            except StateError:
-                pass  # Shown in the Developer API panel.
+            doors.append(developer.start)  # A failure is shown in the Developer API panel.
         mcp_listener = getattr(app.state, "imagine_mcp", None)
         if mcp_listener is not None and mcp_listener.enabled():
-            try:
-                await mcp_listener.start()
-            except StateError:
-                pass  # Shown in the Connect an agent card (imagine_mcp.py).
+            doors.append(mcp_listener.start)  # In the Connect an agent card (imagine_mcp.py).
         if (
             phone_app is not None
             and gateway
@@ -796,10 +949,15 @@ def create_app(
             and remote.enabled
             and not lockdown.active()
         ):
-            try:
-                await gateway.start(phone_app)
-            except StateError:
-                pass  # Shown in the Remote access panel; the desktop app still starts.
+            doors.append(functools.partial(gateway.start, phone_app))  # In the Remote access panel.
+
+        async def open_door(start: Callable[[], Awaitable[Any]]) -> None:
+            if not (leaving or lifecycle.closing):  # A quit meanwhile opens no more.
+                with contextlib.suppress(StateError):  # Shown in its own panel, as above.
+                    await start()
+
+        opening = [asyncio.create_task(open_door(start)) for start in doors]
+        app.state.listeners = opening  # The tests' way to wait for them.
 
         async def keep_phone_listener() -> None:
             """1.1.21 (the owner: "my phone and computer cant connect"): a phone listener that didn't start (its port
@@ -810,6 +968,8 @@ def create_app(
             wait: float = PHONE_RETRY_SECONDS
             while True:
                 await asyncio.sleep(wait)
+                if leaving:  # A quit that takes long: neither opens again after it was closed.
+                    return
                 wait = PHONE_RETRY_SECONDS
                 if callable(heal) and not recovery_only:
                     soon = None
@@ -824,6 +984,9 @@ def create_app(
                         await gateway.start(phone_app)
 
         phone_watch = asyncio.create_task(keep_phone_listener()) if phone_app is not None and gateway else None
+        # KEEPAWAKE (1.1.77): Windows doesn't put this PC to sleep while work runs here (keep_awake.py).
+        awake = getattr(app.state, "keep_awake", None)
+        awake_watch = asyncio.create_task(awake.watch()) if awake is not None else None
         # 1.2: reactions to a paired phone's live camera (camera_reactions.py): one watcher while this host runs.
         camera_reactor = getattr(getattr(app.state, "operations", None), "camera_reactor", None)
         camera_watch = camera_reactor.start() if camera_reactor is not None and not recovery_only else None
@@ -893,15 +1056,19 @@ def create_app(
             # The installed host only: a test host with a startup fixture never starts it.
             engine_jobs.begin()
         if pc_tester is not None:
-            pc_tester.begin()  # Test this PC (batch 284): after a restart, it goes on.
+            pc_tester.begin()  # Test this PC (batch 284): what a run cut short left goes.
+        if keeper is not None:
+            keeper.start()
         if embedding_service is not None:
             embedding_service.begin(lifecycle.workers)  # Follows the chat model (262).
         if decision_service is not None:
             decision_service.begin(lifecycle.workers)  # Beside the chat model too (round 06).
+        start_gc.release()  # The start's own objects are made: collection goes on (start_gc.py).
         try:
             yield
         finally:
             stop_following_lockdown()
+            leaving = True
             if isinstance(store, EncryptedStore):
                 store.flush()  # The open chat (store.lazy) is on disk before the close's steps.
             from bot_shell import updates
@@ -927,7 +1094,14 @@ def create_app(
                 if voice is not None:
                     await voice.close()  # Owned audio drains before later shutdown/force-exit work.
 
+            async def opened() -> None:
+                if opening:
+                    await asyncio.wait(opening, timeout=5)
+
             async def stop_imagine() -> None:
+                worlds = getattr(app.state, "scan_worlds", None)
+                if worlds is not None:
+                    await asyncio.to_thread(worlds.close)  # A photo-real world being made, and its capture's photos.
                 service = getattr(app.state, "imagine", None)
                 if service is not None:
                     await service.close()  # Its engine's processes end with Foldmate (W632).
@@ -951,13 +1125,26 @@ def create_app(
                         # MCP servers that run as programs stop with the session (mcp_programs.py).
                         domains.stop_programs()
 
+            async def stop_awake() -> None:
+                if awake_watch:
+                    awake_watch.cancel()
+                    await asyncio.gather(awake_watch, return_exceptions=True)
+
             async def stop_drafts() -> None:
                 if draft_reaper:
                     draft_reaper.cancel()
                     await asyncio.gather(draft_reaper, return_exceptions=True)
 
+            async def keep_drafts() -> None:
+                with contextlib.suppress(Exception):  # A full or failing profile never holds the exit up.
+                    app.state.kept_drafts.save()  # What the person wrote and hasn't sent (kept_drafts.py).
+
             async def stop_expiry() -> None:
-                for task in (chat_expirer, hand_over_watch, phone_watch, link_start, camera_watch):
+                if cloud_keeper is not None:
+                    await cloud_keeper.stop()
+                if account_keeper is not None:
+                    await account_keeper.stop()
+                for task in (chat_expirer, hand_over_watch, phone_watch, link_start, camera_watch, import_leftovers, old_copies, trash_expirer):
                     if task:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
@@ -966,8 +1153,11 @@ def create_app(
             # or this exit was cancelled; the first failure is raised after the last. Nothing
             # global is stopped (no other containers, WSL or models).
             closing: list[Callable[[], Any]] = [
+                *([keep_drafts] if not recovery_only else []),  # First of all, however long the rest takes.
+                *([keeper.close] if keeper is not None else []),  # No engine is started behind a quit.
                 stop_assist,
                 stop_imagine,
+                opened,  # A listener still opening is up before the stops below: none opens after its own.
                 stop_agents,
                 stop_run,
                 # An engine step puts things back first (engine_web).
@@ -989,6 +1179,7 @@ def create_app(
                 terminals.close,  # And every terminal's running line (code_terminal.py).
                 # The Wallet locks at Quit (round 06, W4): its values are dropped with it.
                 lock_wallet,
+                stop_awake,
                 stop_domains,
                 stop_drafts,
                 stop_expiry,
@@ -996,7 +1187,12 @@ def create_app(
                 *([automation_runner.stop] if automation_runner is not None else []),
                 *([agent_runner.stop] if agent_runner is not None else []),
                 *([update_checker.stop] if update_checker is not None else []),
+                *([model_feed.FEED.stop] if model_feed.FEED is not None else []),
                 *([first_runner.stop] if first_runner is not None else []),  # Stays resumable.
+                *([card_engine_arriving.stop] if card_engine_arriving is not None else []),
+                *([strata_arriving.stop] if strata_arriving is not None else []),
+                *([app.state.own_voices.stop] if getattr(app.state, "own_voices", None) is not None else []),
+                *([app.state.cloud_lists.stop] if getattr(app.state, "cloud_lists", None) is not None else []),
                 *([recovery.close] if recovery else []),
                 # The engine cleanups a synchronous stop above scheduled (mcp_programs.py).
                 container_engine.drain,
@@ -1006,11 +1202,19 @@ def create_app(
                 updates.host_exit_mark(updates_home, close_done=time.time())
 
     lock_view = locks.Locks(store)  # LOCKS: this run's opened chats and startup unlock.
+    low_drive = disk_floor.LowDrive(Path(store.path).parent) if isinstance(store, EncryptedStore) else None
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.router.route_class = LazyAPIRoute  # Each route is analysed at its first request (lazy_routes.py).
     app.state.locks = lock_view
+    if getattr(manager, "kept", None) is not None:
+        on_thread_gone(manager.kept.forget)
+    if images is not None:  # 1.1.77: a chat that closes or goes takes the pictures held in memory for it along.
+        locks.on_shut(store, functools.partial(images.forget_closed, lock_view.closed_among))
+        on_thread_gone(images.forget)
 
     @app.middleware("http")
     async def boundary(request: Request, call_next: Any) -> Any:
+        ranges.short_range(request.scope)
         if request.headers.get("host") != f"127.0.0.1:{PORT}":
             return JSONResponse(
                 {"detail": "Loopback host required"}, status_code=403, headers=HEADERS
@@ -1038,17 +1242,21 @@ def create_app(
             if path.startswith("/api/threads/") and path.endswith("/uploads"):
                 limit = image_artifacts.UPLOAD_IMAGE_BYTES + 65536  # One browser-re-encoded PNG image.
             if path == "/api/documents":
-                limit = 16 * 1024 * 1024 + 65536  # One document (bot_shell/documents.py).
+                limit = body_limits.BAR_FILE  # One document (bot_shell/documents.py).
+            if path == "/api/drafts":
+                limit = kept_drafts.MAX_BYTES  # Every unsent draft of a window (kept_drafts.py).
             if path == "/api/wallet/import/review":
                 limit = wallet_import.MAX_BYTES  # One browser's export (wallet_import.py).
             if path == "/api/dictation/transcribe":
                 limit = DICTATION_WAV  # One dictation: 5 minutes of 16 kHz WAV (dictation.py).
             if path == "/api/imagine/uploads":
-                limit = 20 * 1024 * 1024  # One reference picture (imagine.py MAX_UPLOAD, W636).
+                limit = imagine.MAX_UPLOAD  # One reference picture (W636).
             if path == "/api/imagine/characters/import":
-                limit = 8 * 20 * 1024 * 1024 + 256 * 1024  # One character pack (imagine_characters.py PACK_LIMIT, 1.1.24).
+                limit = imagine_characters.PACK_LIMIT  # One character pack (1.1.24).
             if path == "/api/imagine/photo/save":
                 limit = imagine_photo.BODY_LIMIT  # One edited picture or one studio mix (imagine_photo.py, 1.1.22).
+            if path == imagine_photo.MARK_PATH:
+                limit = imagine_photo.BODY_LIMIT  # 1.1.77: one download on its way to its "made with AI" mark (media_mark.py).
             if path.startswith("/api/imagine/video/") and path.endswith("/poster"):
                 # 1.2 (beta test on a real GPU): a clip's first frame as a PNG in JSON (imagine_video.MAX_POSTER, 1 MiB,
                 # as base64). At the 32 KB default every real poster was refused, so video tiles stayed blank.
@@ -1100,7 +1308,7 @@ def create_app(
             # its own key before a byte of it is read; it has no page session.
             shell_given = request.headers.get("authorization", "")
             from_shell = (
-                path in ("/api/shell/browser/state", "/api/shell/browser/snapshot")
+                path in ("/api/shell/browser/state", "/api/shell/browser/snapshot", "/api/shell/browser/pick")
                 and shell_given.startswith("Bearer ")
                 and secrets.compare_digest(shell_given[7:].encode(), shell_bearer.encode())
             )
@@ -1113,12 +1321,12 @@ def create_app(
                 and overlay is not None
                 and overlay.session_allowed(request)
             )
-            if (limit > 73728 or streamed) and not from_shell and not from_overlay:
+            if (limit > 73728 or streamed) and not from_shell and not from_overlay and not parting(request):
                 if not secrets.compare_digest(
                     request.cookies.get("prm_shell", "").encode(), session_key.encode()
                 ):
                     return JSONResponse(
-                        {"detail": "Open the app through its local launcher to unlock"},
+                        {"detail": SIGNED_OUT.text, "key": SIGNED_OUT.key},
                         status_code=401,
                         headers=HEADERS,
                     )
@@ -1134,11 +1342,11 @@ def create_app(
                 async for chunk in request.stream():
                     if len(chunks) + len(chunk) > limit:
                         return JSONResponse(
-                            {"detail": "Request too large"}, status_code=413, headers=HEADERS
+                            {"detail": TOO_LARGE.text, "key": TOO_LARGE.key}, status_code=413, headers=HEADERS
                         )
                     chunks.extend(chunk)
                 request._body = bytes(chunks)
-        if lifecycle.closing and request.url.path.startswith("/api/"):
+        if lifecycle.closing and request.url.path.startswith("/api/") and not parting(request):
             return JSONResponse(
                 {
                     "detail": "Foldmate is quitting. Open it again from its shortcut.",
@@ -1175,7 +1383,8 @@ def create_app(
         tracked = (
             task is not None
             and request.url.path.startswith("/api/")
-            and request.url.path not in {"/api/lock", "/api/recovery/activate"}
+            # /api/drafts: Quit ends the requests under way, never a leaving window's last words.
+            and request.url.path not in {"/api/lock", "/api/recovery/activate", "/api/drafts"}
         )
         mutation = (
             tracked
@@ -1184,13 +1393,19 @@ def create_app(
             # The memory estimate only reads (bot_shell/model_memory_web.py): it must never
             # hold up a load or recovery that starts while it is being computed.
             and request.url.path not in {"/api/unlock", "/api/models/estimate"}
+            # 1.1.77: nor may the words being typed (kept_drafts.py: memory only).
+            and request.url.path not in {"/api/drafts", "/api/drafts/take"}
+            # 1.1.77: a check, and a download for as long as it runs (minutes to over an hour), change
+            # nothing here: the model, the settings and a backup go on. Restart stays a change.
+            and request.url.path
+            not in {"/api/updates/check", "/api/updates/download", "/api/updates/cancel"}
             # The tray's glass card only hands a click to the tray (bot_shell/tray.py), whose
             # steps check for running work and recovery themselves, as the native menu's do.
             and not request.url.path.startswith("/api/tray/")
         )
         if mutation and recovery and recovery.busy:
             return JSONResponse(
-                {"detail": "Finish or cancel backup and recovery before changing chat state"},
+                {"detail": BACKUP_OPEN.text, "key": BACKUP_OPEN.key},
                 status_code=409,
                 headers=HEADERS,
             )
@@ -1198,12 +1413,15 @@ def create_app(
             lifecycle.requests.add(task)
         if mutation and task is not None:
             mutations.add(task)
+            if request.url.path in LOOKUPS:
+                lookups.add(task)
         try:
             response = await call_next(request)
         finally:
             if tracked and task is not None:
                 lifecycle.requests.discard(task)
                 mutations.discard(task)
+                lookups.discard(task)
         response = await companion_guard.scrubbed(response, companions_closed)  # C3: see above.
         # A route that sends only data (an image preview) keeps its closed policy; only that
         # exact policy is kept, so nothing can loosen the app's own this way.
@@ -1231,6 +1449,9 @@ def create_app(
         elif request.url.path == google_drive.PICKER_PATH:
             response.headers["Content-Security-Policy"] = PICKER_CSP
             response.headers["Referrer-Policy"] = "origin"
+        elif request.url.path == scan_world_web.FRAME_PATH and response.status_code == 200:
+            response.headers["X-Frame-Options"] = "SAMEORIGIN"
+            response.headers["Content-Security-Policy"] = scan_world_web.FRAME_CSP
         elif request.url.path == diagrams.FRAME_PATH:
             # Mermaid's sealed frame (bot_shell/diagrams.py): its own exact policy, an
             # opaque-origin sandbox with no network, framed by this same origin only.
@@ -1244,7 +1465,7 @@ def create_app(
         code = getattr(exc, "code", None)
         if isinstance(code, str):
             content["code"] = code  # Fixed local identifiers only, e.g. an overridable check.
-        content.update(i18n.keyed(exc))  # Its catalog key, for the page's language (i18n.error).
+        content.update(i18n.answered(exc))  # Its catalog key, for the page's language (i18n.error, i18n.fixed).
         offer = getattr(exc, "offer", None)
         if isinstance(offer, dict):
             content["offer"] = offer  # A not-enough-room refusal's one click: another fixed drive (imagine_storage).
@@ -1261,15 +1482,19 @@ def create_app(
         status = 423 if isinstance(exc, locks.CompanionLocked) else 409
         return JSONResponse(content, status_code=status, headers=HEADERS)
 
+    app.add_exception_handler(HTTPException, refusals.answer)  # Its sentence's key too, when it has one.
+
     @app.exception_handler(ConnectorError)
     async def invalid_connector(_: Request, exc: ConnectorError) -> JSONResponse:
-        return JSONResponse({"detail": str(exc)}, status_code=409, headers=HEADERS)
+        return JSONResponse(
+            {"detail": str(exc), **i18n.answered(exc)}, status_code=409, headers=HEADERS
+        )
 
     @app.exception_handler(HubError)
     async def invalid_hub(_: Request, exc: HubError) -> JSONResponse:
         # Its catalog key too (model_hub_client's i18n.error, batch 265), as a StateError's.
         return JSONResponse(
-            {"detail": str(exc), **i18n.keyed(exc)}, status_code=409, headers=HEADERS
+            {"detail": str(exc), **i18n.answered(exc)}, status_code=409, headers=HEADERS
         )
 
     @app.exception_handler(Exception)
@@ -1277,9 +1502,24 @@ def create_app(
         # Outside the middleware, so it sets the security headers itself. No exception text:
         # providers and tools may put prompts, paths or tokens in their messages.
         return JSONResponse(
-            {"detail": "Something went wrong on this computer. Nothing was retried."},
+            {"detail": "Something went wrong on this computer. Try again."},
             status_code=500,
             headers=HEADERS,
+        )
+
+    # 1.1.77: Quit ends the session, then the windows close, and each hands over what was typed in the last second. That one
+    # request is taken with what was valid until Quit began: it only gives words to this host, and gets nothing back.
+    parted: list[tuple[str, str]] = []
+
+    def parting(request: Request) -> bool:
+        given = request.cookies.get("prm_shell", ""), request.headers.get("x-csrf-token", "")
+        return (
+            request.method == "POST"
+            and request.url.path == "/api/drafts"
+            and any(
+                secrets.compare_digest(given[0].encode(), key.encode()) and secrets.compare_digest(given[1].encode(), token.encode())
+                for key, token in parted
+            )
         )
 
     def authorize(request: Request) -> None:
@@ -1288,7 +1528,7 @@ def create_app(
         if not secrets.compare_digest(
             request.cookies.get("prm_shell", "").encode(), session_key.encode()
         ):
-            raise HTTPException(401, "Open the app through its local launcher to unlock")
+            raise refusals.Refused(401, SIGNED_OUT)
         if request.method == "POST" and not secrets.compare_digest(
             request.headers.get("x-csrf-token", "").encode(), csrf.encode()
         ):
@@ -1310,14 +1550,36 @@ def create_app(
             or deciding
             or deleting_bots
             or (coding and coding.active_thread)
-            or (domains and domains.busy.locked())
+            or (domains and domains.working())
             or (models and models.busy)
             or (desktop is not None and desktop.command_jobs.active())
-            or len(mutations) > (1 if reviewing else 0)
+            or len(mutations - lookups if model else mutations) > (1 if reviewing else 0)
         ):
             if model:
                 raise StateError(MODEL_BUSY)
-            raise StateError("Stop all running work and finish pending settings before recovery")
+            raise i18n.error(
+                StateError,
+                "error.recovery_stop_first",
+                "Foldmate is still working. Let it finish or stop it, then start the backup or recovery.",
+            )
+
+    def bot_at_work(bot: str, threads: list[str]) -> bool:
+        """Whether this bot, whose chats are ``threads``, has anything running."""
+        return bool(
+            any(
+                thread in deciding or (thread in jobs and not jobs[thread].done())
+                for thread in threads
+            )
+            or (coding and coding.active_thread in threads)
+            # Answering in another bot's room right now (Rooms).
+            or any(speaking["id"] == bot for speaking in manager.live_speaker.values())
+            # Its managed PC command jobs, in any conversation (a room it's a member of too).
+            or (desktop is not None and desktop.command_jobs.active(bot=bot))
+            or (
+                desktop is not None
+                and any(desktop.command_jobs.active(thread=thread) for thread in threads)
+            )
+        )
 
     def recovery_service() -> Recovery:
         if recovery is None:
@@ -1587,8 +1849,16 @@ def create_app(
         worker to give it to, the timer still does."""
         if not isinstance(store, EncryptedStore) or lifecycle.closing:
             return
+        kept = getattr(manager, "kept", None)
+
+        def save() -> None:
+            over = kept.ended() if kept is not None else []
+            store.flush()
+            if over and not store.poisoned:
+                kept.tidy(over)  # The replies are in the chats' file: their own go (kept_reply.py).
+
         with contextlib.suppress(RuntimeError):
-            saving = asyncio.get_running_loop().run_in_executor(None, store.flush)
+            saving = asyncio.get_running_loop().run_in_executor(None, save)
             # Its outcome is read here (never "never retrieved"); a write that failed poisons the store, which says so.
             saving.add_done_callback(lambda done: done.cancelled() or done.exception())
 
@@ -1624,6 +1894,7 @@ def create_app(
         text = reply.get("text") if isinstance(reply, dict) else None
         if (
             stats.get("finish") != "length"
+            or stats.get("dropped") is True  # A cloud connection that dropped: the reply keeps its note and Continue.
             or reply.get("reasoning_only") is True
             or reply.get("author") == "opencode"
             or reply.get("structured")
@@ -1638,10 +1909,11 @@ def create_app(
         continuation came out exact about 60 percent of the time on a list, the rest restarting it, skipping a line or
         stopping): this chat's replies come from this PC's model on an engine with no prefill (Strata), so a Continue is
         a new turn (manager.STRATACONTINUE), best effort. A companion's cut reply there is not finished by itself (the
-        person's Continue still is): it ends at its last whole sentence (companion_tidy) at once."""
+        person's Continue still is): it ends at its last whole sentence (companion_tidy) at once. A cloud model's too
+        (1.1.77): each finish would also be one more paid request nobody asked for."""
         try:
             if manager.cloud is not None and manager.cloud.is_cloud(thread):
-                return False
+                return CloudModel.prefill is False
         except Exception:  # Unreadable: as this PC's.
             pass
         return getattr(manager.model, "prefill", True) is False
@@ -1670,14 +1942,64 @@ def create_app(
         with locks.turn_phone(phone):
             return locks.companion_chat_closed(store, thread)
 
+    async def scene_fix_nudge(thread: str) -> tuple[str, str] | None:
+        """SCENEFIX (scene_fix.py): ("scene_fix", its prompt) when the turn that just ended answered a Scene Kit brief whose
+        fix run is still to come and the check of the built scene found something to fix; else None."""
+        if coding is None or not scene_fix.enabled() or lockdown.active() or lifecycle.closing:
+            return None
+        if not code_local.preview_on(store):
+            return None
+        entry = scene_fix.pending(store, thread)
+        if entry is None or code_goal.last_ended(store, thread) in ("refusal", "guard"):
+            return None
+        if code_goal.asks_person(code_goal.last_reply(store, thread)):
+            return None  # The reply asked the person something: their answer comes first.
+        root = coding.bridge.root_for(thread)
+        try:
+            built = root is not None and project_open.resolve(Path(root), entry).is_file()
+        except (StateError, OSError):
+            built = False
+        if not built:
+            return None
+        try:  # A check that fails sends nothing: the turn loop goes on as if there were no fix run.
+            picture = scene_fix.picture(store, thread)
+            seen = await scene_fix.review(coding.bridge.preview, thread, entry, picture=picture)
+            text = scene_fix.prompt(entry, scene_fix.findings(seen), picture=picture, round=scene_fix.sent(store, thread) + 1)
+        except Exception:
+            return None
+        if message_queue.view(thread)["items"] or lifecycle.closing or lockdown.active():
+            return None  # The person wrote meanwhile (theirs goes first), or Foldmate is locking or closing.
+        return None if text is None else (scene_fix.AUTO, text)
+
+    async def goal_review(thread: str, rounds: int) -> tuple[tuple[str, str] | None, i18n.Text | None] | None:
+        """GOALCHECK (code_goal_check.py): the check of the goal the turn that just ended worked on: (OpenCode's next prompt or
+        None, a notice or None), or None when nothing was checked and code_goal decides."""
+        step, goal = getattr(coding, "goal_steps", {}).pop(thread, None), code_goal_check.on(store, thread)
+        if coding is None or step is None or goal is None or lifecycle.closing or not code_goal_check.due(store, thread, step):
+            return None
+        at, found = (store.goal_state(thread) or {}).get("at"), None
+        if step.request is not None:
+            activity.report(thread, "goal")
+            try:
+                found = await coding.review_goal(thread, goal, step)
+            finally:
+                activity.report(thread, "idle")
+        if code_goal_check.on(store, thread) != goal or (store.goal_state(thread) or {}).get("at") != at:
+            return None  # Paused, deleted or set again meanwhile: the verdict was on the goal as it was.
+        if lifecycle.closing or (message_queue.view(thread)["items"] and (found or {}).get("verdict") != "done"):
+            return None, None  # Foldmate is locking or closing, or the person wrote meanwhile: theirs goes first.
+        return code_goal_check.after(store, thread, step, found, rounds)
+
     async def work(thread: str) -> None:
         def note(said: str | i18n.Text) -> None:
             note_thread(thread, said)
 
         auto_steps = 0
         between = False  # QUEUEPICSTOP: a reply is written and the queue's next message is being started.
+        checking = False  # GOALCHECK: a reply is written and its goal is being checked.
         finishes = 0  # COMPANION_FINISHES for the message being answered.
         goal_rounds, went_on, loop_said = 0, False, False  # CODEGOAL / CODEGOON / CODELOOP since the person's last message.
+        guards = 0  # CODEGUARD's prompts since then.
         answered = False
         turn_outcomes.pop(thread, None)
         # A room's round (Rooms P2a): the newest message's speakers answer it one at a time, in
@@ -1710,6 +2032,7 @@ def create_app(
                         with locks.turn_phone(turn_phone_of(thread)):  # PHONETURN (1.1.68)
                             outcome = await manager.reply(thread, speaker=named[at])
                 else:
+                    code_goal.started(store, thread)
                     # PHONETURN (1.1.68): a reply to a phone's message reads other chats as that phone may.
                     with locks.turn_phone(turn_phone_of(thread)):
                         outcome = await manager.reply(thread)
@@ -1741,6 +2064,8 @@ def create_app(
                     if outcome != "answered" and not quiet:
                         if outcome != "approval":  # Fail-stop; an approval holds the round.
                             end_round(thread, plan, failed=True)
+                            if plan is None and manager.codes_directly(thread):
+                                code_goal.stopped(store, thread, goal_rounds, "failed")  # Its reply says why.
                         pause_queue(
                             thread, "Review the last result or approval before resuming.", reply_ended=outcome != "approval"
                         )
@@ -1766,18 +2091,45 @@ def create_app(
                         code_goal.note_met(store, thread, looped=coding is not None and thread in coding.looped)
                     else:
                         looped = coding.looped.pop(thread, None) if coding is not None else None
-                        nudge = code_goal.next_prompt(store, thread, goal_rounds, went_on, looped, loop_said)
+                        checking = True  # 1.1.77: during both checks, so a Stop says "Stopped.": the reply is written.
+                        # SCENEFIX (scene_fix.py): a Scene Kit build's own fix run goes first, once per brief.
+                        nudge = await scene_fix_nudge(thread) if looped is None else None
+                        checked = None
+                        if nudge is None and looped is None:
+                            checked = await goal_review(thread, goal_rounds)
+                        checking = False
+                        if lifecycle.closing:
+                            break  # As above: what the checks took, Foldmate may be closing by now.
+                        written = bool(message_queue.view(thread)["items"]) or thread in code_steers
+                        if checked is None and nudge is None and written:
+                            # 1.1.77: written while the scene was looked at. The goal's own prompt went ahead of it.
+                            code_goal.note_met(store, thread, looped=looped is not None)
+                            checked = None, None
+                        if checked is not None:
+                            nudge, found = checked
+                            if found is not None:
+                                note(found)
+                        elif nudge is None:
+                            nudge = code_goal.next_prompt(store, thread, goal_rounds, went_on, looped, loop_said, guards)
                         if nudge is not None:
                             kind, text = nudge
                             goal_rounds += kind == "goal"
                             went_on = went_on or kind == "go_on"
+                            guards += kind == "guard"
                             loop_said = loop_said or kind == "loop"
                             if kind == "loop" and coding is not None:
                                 coding.carry_loop(thread)  # LOOPCARRY: "Don't run it again" is the guard's too.
-                            store.append(thread, "user", code_goal.prompt_body(store, thread, kind, text))
+                            # CODEGUARD's shows as a go-on ("Sent automatically to go on").
+                            sent_as = "go_on" if kind == "guard" else kind
+                            store.append(thread, "user", code_goal.prompt_body(store, thread, sent_as, text))
                             continue
+                        paused = None
+                        if checked is None:
+                            paused = code_goal.stopped(store, thread, goal_rounds, None if looped is None else "loop")
+                        if paused is not None:
+                            note(paused)
                 finishes = 0  # The next queued message is a new one to answer.
-                goal_rounds, went_on, loop_said = 0, False, False  # A person's message: all three start again.
+                goal_rounds, went_on, loop_said, guards = 0, False, False, 0  # A person's message: all start again.
                 # B1162-35 in the same session (1.1.63): a steer this reply ended without reading goes next, unmarked,
                 # ahead of what was queued before it (as CODESTEER's below), never into the next message's reply.
                 with contextlib.suppress(StateError, OSError):
@@ -1805,8 +2157,12 @@ def create_app(
                 if not went:
                     DEFERRED.set(was_deferred)
                     break
+                with contextlib.suppress(StateError, OSError):  # Stop before its first word gives this one back.
+                    started_by[thread] = newest_message(thread)
         except asyncio.CancelledError:
-            if between:
+            if checking:  # GOALCHECK: Stop while the goal was being checked: the reply stands.
+                note(i18n.text("notice.stopped", "Stopped."))
+            if between or checking:
                 # QUEUEPICSTOP (1.1.69, the bug review's L1): Stop (or Send now's stop) landed after the reply was
                 # written, while the queue's next message was taking its picture of the live view. The reply stands
                 # as it ended; the queue is held as Stop asks; nothing says "No reply was written yet" under it.
@@ -1833,25 +2189,36 @@ def create_app(
             end_round(thread, plan, failed=True)
             pause_queue(thread, "A turn failed. Review the last result before resuming.")
             reason = str(exc).rstrip()
-            if reason and not reason.endswith((".", "!", "?")):
-                reason += "."
-            # Only a turn that sent an action may have changed something, as Stop and a model
-            # failure say it (qa354: a plain chat's too-long message warned about one).
-            if thread in manager.dispatched:
-                reason += " A previously dispatched action may have completed; inspect it before retrying."
-            note(reason)
+            if key := getattr(exc, "key", None):
+                # 1.1.77: with its key, so the page shows it in its language (it was saved as English words alone).
+                note(i18n.Text(str(key), reason, dict(getattr(exc, "vars", None) or {})))
+                if thread in manager.dispatched:
+                    note(
+                        i18n.text(
+                            "model_failure.dispatched",
+                            "Something was already done on the way to that reply. Check its result before you try again.",
+                        )
+                    )
+            else:
+                if reason and not reason.endswith((".", "!", "?")):
+                    reason += "."
+                # Only a turn that sent an action may have changed something, as Stop and a model
+                # failure say it (qa354: a plain chat's too-long message warned about one).
+                if thread in manager.dispatched:
+                    reason += " A previously dispatched action may have completed; inspect it before retrying."
+                note(reason)
         except ModelFailure as exc:
             # This PC's model failed for a known reason: that reason's fixed sentence, in the
             # page's language (manager.failure), never the model server's own words.
             turn_outcomes[thread] = "failed"
             end_round(thread, plan, failed=True)
             pause_queue(thread, "A turn failed. Review the last result before resuming.")
-            note(i18n.Text(str(getattr(exc, "key", "")), str(exc)))
+            note(i18n.Text(str(getattr(exc, "key", "")), str(exc), dict(getattr(exc, "vars", None) or {})))
             if thread in manager.dispatched:
                 note(
                     i18n.text(
                         "model_failure.dispatched",
-                        "An action had already been sent in this turn; check its result before trying again.",
+                        "Something was already done on the way to that reply. Check its result before you try again.",
                     )
                 )
         except (CloudError, lockdown.LockdownError) as exc:
@@ -1859,27 +2226,36 @@ def create_app(
             turn_outcomes[thread] = "failed"
             end_round(thread, plan, failed=True)
             pause_queue(thread, "A turn failed. Review the last result before resuming.")
-            note(str(exc))
+            note(i18n.said(exc))  # Keyed: in the person's language, and the page adds the way to more credits (creditsLine).
         except Exception:
             turn_outcomes[thread] = "failed"
             end_round(thread, plan, failed=True)
             pause_queue(thread, "A turn failed. Review the last result before resuming.")
             # 1.1.64 (FAILWORDS, pass 3): keyed, so the page shows it in the person's language (it was English everywhere); the
-            # English stays word for word (the page's tone and Try again read it, and saved notices keep it).
+            # page's tone, Try again and an automation's row go by the key, and by the old words in a notice saved before.
             note(
                 i18n.text(
                     "notice.turn_failed",
-                    "The turn could not finish reliably. Your message is saved; no automatic retry or cloud fallback was used.",
+                    "That reply couldn't be finished. Your message is still here; try again.",
                 )
             )
         finally:
             clear_turn_marker(thread)
+            if desktop is not None:
+                desktop.person_hands_back(thread)  # Its task ended while the person had the computer.
             if not DEFERRED.get():
                 # REPLYSAVE: the person's own turn ended (an idle prompt's or a quiet moment's keeps the timer: its
                 # silent ones are swept a moment later, and each write is the whole profile).
                 save_soon()
+            if turn_outcomes.get(thread) != "approval":
+                with contextlib.suppress(Exception):  # GOALSTOP: whatever ended them, nothing works on a goal still on.
+                    if manager.codes_directly(thread):
+                        code_goal.ended(store, thread)
             if desktop is not None and turn_outcomes.get(thread) != "approval":
                 desktop.end_task(thread)  # W539: an allowed task ends with its turn.
+                desktop.lent.discard(thread)  # TEXTBAR: desktop control lent to a phone's turn too.
+            if images is not None:  # 1.1.77: a chat locked while it worked went on; what it held since goes now.
+                images.forget_closed(lock_view.closed_among)
             if desktop is not None and not lifecycle.closing:
                 # FOLLOWUP (job_followup.py): a job that ended during this turn, unread, goes on now; and the reply
                 # says when PC commands are still running here (Grok Build 1.0.79's end-of-turn count).
@@ -1903,6 +2279,7 @@ def create_app(
                 # not at the start of the next message (compact_ahead.py). It yields to any request.
                 compacting_ahead.turn_ended(thread)
             prewarm.turn_ended()  # A read-ahead that waited for this turn may run now (round 06).
+            later.turn_ended()
 
     title_tasks: dict[str, asyncio.Task[Any]] = {}
 
@@ -1971,19 +2348,47 @@ def create_app(
         # Cancellation before coroutine entry cannot reach its finally.
         task.add_done_callback(lambda done: forget_title(thread, done))
 
-    async def name_thread(thread: str) -> None:
-        """LM Studio-style automatic names: once, after the first reply, only when idle."""
+    async def name_thread(thread: str, late: bool = False) -> None:
+        """LM Studio-style automatic names: once, after the first reply, only when idle. ``late``: the model keeps one chat, and
+        the person has left this one (late_titles.py)."""
         try:
-            await asyncio.sleep(0.2)  # Let this thread's own job finish first.
+            asked: list[int] = []
+
+            async def ask(messages: list[dict[str, Any]]) -> str | None:
+                asked.append(1)
+                return await title_request(thread, messages)
+
+            if not late:
+                await asyncio.sleep(0.2)  # Let this thread's own job finish first.
+                if title_wanted(thread) and await asyncio.to_thread(needs_name, thread) and not await asyncio.to_thread(local_runtime.keeps_chats):
+                    later.wait(thread)
+                    return
             await auto_titles.maybe_title(
                 store,
                 thread,
                 enabled=lambda: chat_web.ui_preferences(store).get("auto_titles") is not False,
                 idle=lambda: model_idle(thread),
-                ask=lambda messages: title_request(thread, messages),
+                ask=ask,
             )
+            if late and asked:
+                prewarm.loaded()  # The engine holds no chat now: what every new one starts with is read ahead, as after a load.
         finally:
             forget_title(thread, asyncio.current_task())
+
+    def needs_name(thread: str) -> bool:
+        try:
+            return auto_titles.automatic_name(store, thread) is not None
+        except (StateError, OSError, ValueError, KeyError, TypeError):
+            return False  # Deleted meanwhile.
+
+    async def name_late(thread: str) -> bool:
+        if not await asyncio.to_thread(needs_name, thread):
+            return True
+        task = title_tasks[thread] = asyncio.create_task(name_thread(thread, late=True))  # A reply that starts cancels it, as any name.
+        await asyncio.wait([task])
+        return not await asyncio.to_thread(needs_name, thread)
+
+    later = late_titles.LateTitles(name_late, track=lifecycle.track)
 
     def skill_draft_ready(thread: str) -> None:
         """Before a skill draft (skills_web.py): refused plainly, never waited for, while this
@@ -1991,9 +2396,17 @@ def create_app(
         PC's model as the automatic names do (title_request), so lockdown doesn't stop it and
         nothing goes to a cloud model."""
         if thread in deciding or (thread in jobs and not jobs[thread].done()):
-            raise StateError("Wait for the reply to finish, then make the skill")
+            raise i18n.error(
+                StateError,
+                "error.skill_wait_reply",
+                "Wait for the reply to finish, then make the skill.",
+            )
         if models is not None and models.busy:
-            raise StateError("Wait for the model operation to finish, then make the skill")
+            raise i18n.error(
+                StateError,
+                "error.model_busy_retry",
+                "A model is being loaded or unloaded. Wait until that is done, then try again.",
+            )
         listening = getattr(models, "listening", None)
         if callable(listening) and listening() is False:
             raise StateError("Load a model first, then make the skill")
@@ -2054,6 +2467,14 @@ def create_app(
         zen = manager.zen_turn(thread) if choice is None else manager.zen_sends(thread, choice)
         return not zen
 
+    def first_model_coming(thread: str, choice: dict[str, Any] | None) -> bool:
+        """FIRSTQUESTION (1.1.77): whether this message waits for the first model (first_run.coming): it needs this PC's
+        model, the person has chosen one, and none can answer yet."""
+        if first_runner is None or not first_runner.coming() or not local_turn(thread, choice):
+            return False
+        listening = getattr(models, "listening", None)
+        return bool(models and models.busy) or (callable(listening) and listening() is False)
+
     def queued_choice(thread: str, identifier: str | None) -> dict[str, Any] | None:
         """The research and route of the queued message a resume sends: the named one, or the
         first."""
@@ -2067,10 +2488,14 @@ def create_app(
         # A cloud conversation needs no local model (send_message): a load never holds it up
         # (bug hunt, 2026-10-21: it was refused here after send_message let it through). Nor does
         # OpenCode Zen's task (local_turn).
-        if local_turn(thread, choice) and models and models.busy:
+        # RECOVER, GOODSTART: an engine that comes back by itself, or with Vision for a picture, is waited for by the turn.
+        if local_turn(thread, choice) and models and models.busy and not (keeper is not None and keeper.coming()):
             raise StateError("Wait for the model operation to finish before sending messages")
         if store.thread(thread)["bot_id"] in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         for finished in [key for key, task in jobs.items() if task.done()]:
             del jobs[finished]
         if thread in deciding or (thread in jobs and not jobs[thread].done()):
@@ -2090,10 +2515,20 @@ def create_app(
         mark_running(thread)
         launch_work(thread)
 
+    # 1.1.77 (take_back.py): the person's message the turn that runs now answers first. A turn that began
+    # any other way (Regenerate, Edit, Continue, an approval) has none. And the chats left empty by a message taken back.
+    started_by: dict[str, int] = {}
+    emptied: set[str] = set()
+
+    def newest_message(thread: str) -> int:
+        with store.db() as db:
+            return int(db.execute("SELECT MAX(id) FROM events WHERE thread_id=? AND kind='user'", (thread,)).fetchone()[0])
+
     def launch_work(thread: str) -> None:
         """Keep cancellation-before-first-step distinct from an action with uncertain effects.
         A coroutine cancelled before entry never reaches work's except/finally blocks.
         """
+        started_by.pop(thread, None)
         # A newly admitted reply takes priority over housekeeping already using the model.
         # Cancel only host-owned automatic names, never replies, tools or other sessions.
         for naming in tuple(title_tasks.values()):
@@ -2244,6 +2679,26 @@ def create_app(
     async def code_diff_script() -> FileResponse:
         return FileResponse(ASSETS / "code-diffs.js", media_type="text/javascript")
 
+    @app.get("/computer-view.js")
+    async def computer_view_script() -> FileResponse:
+        return FileResponse(ASSETS / "computer-view.js", media_type="text/javascript")
+
+    @app.get("/computer-view.css")
+    async def computer_view_styles() -> FileResponse:
+        return FileResponse(ASSETS / "computer-view.css", media_type="text/css")
+
+    @app.get("/lock-try.js")
+    async def lock_try_script() -> FileResponse:
+        return FileResponse(ASSETS / "lock-try.js", media_type="text/javascript")
+
+    @app.get("/step-words.js")
+    async def step_words_script() -> FileResponse:
+        return FileResponse(ASSETS / "step-words.js", media_type="text/javascript")
+
+    @app.get("/tool-words.js")
+    async def tool_words_script() -> FileResponse:
+        return FileResponse(ASSETS / "tool-words.js", media_type="text/javascript")
+
     @app.get("/formatted-text.js")
     async def formatted_text_script() -> FileResponse:
         return FileResponse(ASSETS / "formatted-text.js", media_type="text/javascript")
@@ -2258,15 +2713,16 @@ def create_app(
         """Settings > App > Open-source licenses: the bundle's third-party notices, and whether
         the bundled browser's own list is there (bot_shell/licenses.py)."""
         authorize(request)
+        from app.model_hub import dictation as speech_models
         from bot_shell import licenses
 
         from bot_shell import tts_catalog
 
-        # C3 Voices: the downloadable voices' credits too (CC BY's attribution: Pocket TTS).
+        # C3 Voices: the downloadable voices' credits too (CC BY's attribution: Pocket TTS), and the speech models'.
         return {
             "text": await asyncio.to_thread(licenses.text),
             "browser": licenses.has_browser(),
-            "models": tts_catalog.attribution_text(),
+            "models": f"{tts_catalog.attribution_text()}\n{speech_models.CREDITS}",
         }
 
     @app.get("/api/licenses/browser")
@@ -2294,6 +2750,11 @@ def create_app(
         """Imagine's maker marks (1.1.20): LobeHub's, bundled in ui/logos-lobehub (MIT; NOTICE.txt there)."""
         return FileResponse(ASSETS / "imagine-makers.js", media_type="text/javascript")
 
+    @app.get("/imagine-take.js")
+    async def imagine_take_script() -> FileResponse:
+        """The microphone for a take in Imagine, on the audio thread (1.1.77)."""
+        return FileResponse(ASSETS / "imagine-take.js", media_type="text/javascript")
+
     @app.get("/imagine-loudness.js")
     async def imagine_loudness_script() -> FileResponse:
         """AUDIODYN: the Audio Studio's loudness and peak maths (K-weighting, gated LUFS, true peak, limiter): pure."""
@@ -2301,13 +2762,30 @@ def create_app(
 
     @app.get("/imagine-anim-core.js")
     async def imagine_anim_core_script() -> FileResponse:
-        """Imagine's animation engine (1.2 chunk two): pure, loaded before the Animation editor's sheet."""
+        """Imagine's animation engine (1.2 chunk two): pure, loaded before the Animation editor's sheet (imagine.js, IMAGINE_CORES)."""
         return FileResponse(ASSETS / "imagine-anim-core.js", media_type="text/javascript")
 
     @app.get("/imagine-fx-core.js")
     async def imagine_fx_core_script() -> FileResponse:
         """C59: the video transitions and effects (the pure model the editors' preview and export share), loaded before them."""
         return FileResponse(ASSETS / "imagine-fx-core.js", media_type="text/javascript")
+
+    @app.get("/model-pick.js")
+    async def model_pick_script() -> FileResponse:
+        return FileResponse(ASSETS / "model-pick.js", media_type="text/javascript")
+
+    @app.get("/model-pick.css")
+    async def model_pick_stylesheet() -> FileResponse:
+        return FileResponse(ASSETS / "model-pick.css", media_type="text/css")
+
+    @app.get("/imagine-private.js")
+    async def imagine_private_script() -> FileResponse:
+        """Private generation's switch, its door and its keep of unsaved work: loaded before Imagine's pages."""
+        return FileResponse(ASSETS / "imagine-private.js", media_type="text/javascript")
+
+    @app.get("/imagine-private.css")
+    async def imagine_private_style() -> FileResponse:
+        return FileResponse(ASSETS / "imagine-private.css", media_type="text/css")
 
     @app.get("/imagine.js")
     async def imagine_script() -> FileResponse:
@@ -2320,6 +2798,16 @@ def create_app(
     @app.get("/model-library.js")
     async def model_library_script() -> FileResponse:
         return FileResponse(ASSETS / "model-library.js", media_type="text/javascript")
+
+    @app.get("/model-list.js")
+    async def model_list_script() -> FileResponse:
+        """What every model browser shows of a model from the model list (1.1.77)."""
+        return FileResponse(ASSETS / "model-list.js", media_type="text/javascript")
+
+    @app.get("/hub-new.js")
+    async def hub_new_script() -> FileResponse:
+        """Models, Discover: the New part (1.1.77)."""
+        return FileResponse(ASSETS / "hub-new.js", media_type="text/javascript")
 
     @app.get("/runtimes.js")
     async def runtimes_script() -> FileResponse:
@@ -2348,6 +2836,10 @@ def create_app(
     @app.get("/browser-native.js")
     async def browser_native_script() -> FileResponse:
         return FileResponse(ASSETS / "browser-native.js", media_type="text/javascript")
+
+    @app.get("/browser-pick.js")
+    async def browser_pick_script() -> FileResponse:
+        return FileResponse(ASSETS / "browser-pick.js", media_type="text/javascript")
 
     @app.get("/browser-pane.css")
     async def browser_pane_stylesheet() -> FileResponse:
@@ -2390,6 +2882,23 @@ def create_app(
     async def code_sidebar_css() -> FileResponse:
         return FileResponse(ASSETS / "code-sidebar.css", media_type="text/css")
 
+    # GITVIEW and DIFFCOMMENTS (1.1.77): the Changes panel's Git view and the comments on a change's lines.
+    @app.get("/code-git.js")
+    async def code_git_js() -> FileResponse:
+        return FileResponse(ASSETS / "code-git.js", media_type="text/javascript")
+
+    @app.get("/code-comments.js")
+    async def code_comments_js() -> FileResponse:
+        return FileResponse(ASSETS / "code-comments.js", media_type="text/javascript")
+
+    @app.get("/chat-menus.css")
+    async def chat_menus_style() -> FileResponse:
+        return FileResponse(ASSETS / "chat-menus.css", media_type="text/css")
+
+    @app.get("/code-changes.css")
+    async def code_changes_css() -> FileResponse:
+        return FileResponse(ASSETS / "code-changes.css", media_type="text/css")
+
     @app.get("/split.css")
     async def split_css() -> FileResponse:
         return FileResponse(ASSETS / "split.css", media_type="text/css")
@@ -2397,6 +2906,14 @@ def create_app(
     @app.get("/pc-activity.js")
     async def pc_activity_js() -> FileResponse:
         return FileResponse(ASSETS / "pc-activity.js", media_type="text/javascript")
+
+    @app.get("/pc-commands.js")
+    async def pc_commands_js() -> FileResponse:
+        return FileResponse(ASSETS / "pc-commands.js", media_type="text/javascript")
+
+    @app.get("/pc-commands.css")
+    async def pc_commands_css() -> FileResponse:
+        return FileResponse(ASSETS / "pc-commands.css", media_type="text/css")
 
     @app.get("/pc-activity.css")
     async def pc_activity_css() -> FileResponse:
@@ -2440,7 +2957,7 @@ def create_app(
 
     @app.post("/api/open-link")
     async def open_link(request: Request) -> dict[str, bool]:
-        """A link the person clicked and confirmed opens in their default browser."""
+        """A link the person clicked opens in their default browser."""
         authorize(request)
         url = links.checked((await body(request)).get("url"))
         await asyncio.to_thread(links.open_in_browser, url)
@@ -2492,6 +3009,10 @@ def create_app(
     @app.get("/composer.css")
     async def composer_stylesheet() -> FileResponse:
         return FileResponse(ASSETS / "composer.css", media_type="text/css")
+
+    @app.get("/contrast.css")
+    async def contrast_stylesheet() -> FileResponse:
+        return FileResponse(ASSETS / "contrast.css", media_type="text/css")
 
     @app.get("/foldmate.css")
     async def foldmate_stylesheet() -> FileResponse:
@@ -2617,6 +3138,10 @@ def create_app(
     async def find_script() -> FileResponse:
         return FileResponse(ASSETS / "find.js", media_type="text/javascript")
 
+    @app.get("/account.js")
+    async def account_js() -> FileResponse:
+        return FileResponse(ASSETS / "account.js", media_type="text/javascript")
+
     @app.get("/chat-archive.js")
     async def chat_archive_script() -> FileResponse:
         return FileResponse(ASSETS / "chat-archive.js", media_type="text/javascript")
@@ -2640,6 +3165,10 @@ def create_app(
     @app.get("/cloud-picker.js")
     async def cloud_picker_script() -> FileResponse:
         return FileResponse(ASSETS / "cloud-picker.js", media_type="text/javascript")
+
+    @app.get("/fusion-side.js")
+    async def fusion_side_script() -> FileResponse:
+        return FileResponse(ASSETS / "fusion-side.js", media_type="text/javascript")
 
     @app.get("/chat-power.js")
     async def chat_power_script() -> FileResponse:
@@ -2691,6 +3220,7 @@ def create_app(
         if request_shutdown is None:
             raise StateError("This embedded host does not expose backend shutdown")
         # Revoke all old unlock/approval credentials, even if cleanup fails.
+        parted[:] = [(session_key, csrf)] if not lifecycle.closing else parted
         session_key, csrf, launch_key = (secrets.token_urlsafe(32) for _ in range(3))
         native_browser = getattr(app.state, "browser_native", None)
         if native_browser is not None:
@@ -2709,7 +3239,7 @@ def create_app(
             domains.clear_drafts()
             domains.stop_programs()  # MCP servers that run as programs stop with the session (mcp_programs.py).
         # Quit Foldmate unloads Foldmate's own model and stops its private web research (340).
-        stopping = lifecycle.begin_lock(**quit_steps())
+        stopping = lifecycle.begin_lock(**quit_steps(), farewell=drafts.farewell)
         app.state.quit_requested = True  # Its app windows then close too (tray.close_after_quit).
         quit_started()  # QUITNOW (1.1.43): the windows and the tray icon go now; the steps finish out of sight.
         result = await asyncio.shield(stopping)
@@ -2725,13 +3255,13 @@ def create_app(
         response.delete_cookie("prm_shell", path="/", httponly=True, samesite="strict")
         return response
 
-    def quit_started() -> None:
+    def quit_started(how: str = "quit_now") -> None:
         """QUITNOW (1.1.43; the owner, 2026-11-16: "It also takes forever to exit ... why does it not close instantly
         like every other app ever made"): Quit's steps (unload the model, stop the private web research, end the
         engine) take up to about 47 s, and the window and the tray icon waited for all of them. The installed host
         (run.py) sets ``app.state.quit_now`` to close them at once; the steps then finish out of sight, and a
         launch meanwhile waits for this host to end (launch.launch). Never raises: Quit goes on either way."""
-        now = getattr(app.state, "quit_now", None)
+        now = getattr(app.state, how, None)
         if callable(now):
             with contextlib.suppress(Exception):
                 now()
@@ -2811,6 +3341,7 @@ def create_app(
             raise StateError("This embedded host does not expose backend shutdown")
         if recovery is not None and recovery.busy:
             raise i18n.error(StateError, "tray.backup_exit", "A backup or recovery is running. Exit when it has finished.")
+        parted[:] = [(session_key, csrf)] if not lifecycle.closing else parted
         session_key, csrf, launch_key = (secrets.token_urlsafe(32) for _ in range(3))
         assist_clear()  # As Lock & stop (batch 289).
         chat_imports.clear()  # As Lock & stop: a pending chat import review is dropped.
@@ -2825,10 +3356,12 @@ def create_app(
         if domains:
             domains.clear_drafts()
             domains.stop_programs()  # MCP servers that run as programs stop with the session (mcp_programs.py).
-        stopping = lifecycle.begin_lock(**(quit_steps() if unload else {}))
-        if unload:  # Quit Foldmate, not the installer's close (which closes the windows itself).
+        stopping = lifecycle.begin_lock(**(quit_steps() if unload else {}), farewell=drafts.farewell)
+        if unload:  # Quit Foldmate, not the installer's close.
             app.state.quit_requested = True
             quit_started()  # QUITNOW (1.1.43).
+        else:
+            quit_started("close_windows")  # 1.1.77: now, while the host can still take their last words (kept_drafts.py).
         result = await asyncio.shield(stopping)
         if desktop is not None:
             desktop.forget()  # Once the stop finished: nothing still in flight refills it.
@@ -2852,7 +3385,7 @@ def create_app(
             # A model still loading: its load is cancelled, as by the model sheet's Eject.
             return await models.cancel_load()
         try:
-            require_idle()
+            require_idle(model=True)
         except StateError:
             raise i18n.error(
                 StateError, "tray.working_eject", "Foldmate is still working. Let that finish, then eject the model."
@@ -2866,7 +3399,23 @@ def create_app(
             require_idle()
         except StateError:
             return True
-        return bool(recovery is not None and recovery.busy)
+        return bool(recovery is not None and recovery.busy) or making()
+
+    def making() -> bool:
+        """What else Quit ends (1.1.77: it went without a word, a film of forty minutes too): something Imagine is making, a
+        line running in a terminal, a file coming down in the person's browser."""
+        browser = getattr(app.state, "browser_native", None)
+        if terminals.active() or (browser is not None and browser.downloading()):
+            return True
+        service, speak = getattr(app.state, "imagine", None), getattr(app.state, "imagine_speak", None)
+        if service is None:
+            return False
+        if (service.job_task is not None and not service.job_task.done()) or (speak is not None and speak.at_work()):
+            return True
+        from bot_shell import imagine_story, imagine_videoedit
+
+        exports = [*imagine_story.board_for(service).exports.values(), *imagine_videoedit.editor_for(service).jobs.values()]
+        return any(job["status"] in ("starting", "running", "saving") for job in exports)
 
     async def update_busy() -> bool:
         """tray_busy for the updater, and busy for as long as Foldmate quits (bugs-1143): Quit stops the running
@@ -2982,7 +3531,7 @@ def create_app(
             raise i18n.error(StateError, "tray.model_busy", "A model operation is already in progress")
         request, name = await asyncio.to_thread(models.recent_load_request, model)
         try:
-            require_idle()
+            require_idle(model=True)
         except StateError:
             raise i18n.error(
                 StateError, "tray.working_load", "Foldmate is still working. Let that finish, then load the model."
@@ -3043,9 +3592,17 @@ def create_app(
         if data.get("confirm") is not True:
             raise StateError("Confirm downloading an encrypted portable backup")
         service = recovery_service()
-        path = await service.export(data.get("passphrase"), require_idle)
+        private = data.get("private") is True  # Library > Private too: the person's own tick (private_backup.py).
+        if private:
+            from bot_shell import imagine_locks
+
+            folders = imagine_locks.get_folders(getattr(app.state, "imagine", None))
+            if folders is not None and not folders.is_open(imagine_locks.PRIVATE):
+                raise imagine_locks.private_closed()  # With the password on, it goes along only while it is open.
+        path = await service.export(data.get("passphrase"), require_idle, private)
         return FileResponse(
             path,
+            headers={"X-Left-Out": str(service.left_out)},
             filename="foldmate-backup.prmbak",
             media_type="application/octet-stream",
             background=BackgroundTask(service.remove_export, path),
@@ -3125,7 +3682,16 @@ def create_app(
     async def restore_access(bot: str, request: Request) -> dict[str, bool]:
         authorize(request)
         data = await body(request)
-        require_idle(reviewing=True)
+        with store.db() as db:
+            threads = [row[0] for row in db.execute("SELECT id FROM threads WHERE bot_id=?", (bot,))]
+            projects = [row[0] for row in db.execute("SELECT id FROM projects WHERE bot_id=?", (bot,))]
+        # 1.1.77: only this bot's own work holds its access: any other chat's reply, a model search or an open file dialog did.
+        if bot in deleting_bots or bot_at_work(bot, threads):
+            raise i18n.error(
+                StateError,
+                "bot.access_busy",
+                "This bot is still working. Let it finish or stop it, then change its access.",
+            )
         granted = recovery_access.grant(
             store,
             router,
@@ -3136,9 +3702,10 @@ def create_app(
         )
         if coding is not None:
             # The kept-warm OpenCode works in the old folder, which Windows then won't let the
-            # person move or delete: it goes now, and the next request starts it again (273).
-            with contextlib.suppress(Exception):
-                await coding.release()
+            # person move or delete: it goes now, and the next request starts it again (273). Another bot's stays.
+            for project in projects:
+                with contextlib.suppress(Exception):
+                    await coding.release(project)
         return granted
 
     from bot_shell import read_views
@@ -3146,8 +3713,9 @@ def create_app(
 
     sidebar_reads = ReadViews(store)
 
-    def list_threads(rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-        """The 200 newest chats as the sidebar and the phone show them, or these ``rows``."""
+    def list_threads(rows: list[dict[str, Any]] | None = None, unlisted: bool = False) -> list[dict[str, Any]]:
+        """The 200 newest chats as the sidebar and the phone show them, or these ``rows`` (with
+        ``unlisted``, an archived one too)."""
         places = workspaces.thread_workspaces(store)
         hidden = pc_test.hidden_bots(store)  # Test this PC's own bot (batch 284).
         pinned = chat_web.pinned_threads(store)
@@ -3162,16 +3730,17 @@ def create_app(
             put_away = chat_archive.ids(db)  # Archived: not in the sidebar (ARCHIVE).
             put_away |= temporary_chats.worker_ids(db)  # Fusion 2: a worker's conversation is never listed.
         locked_now = locks.locked_ids(store)  # LOCKS: a closed one shows no title or text.
+        shut = lock_view.closed_among(locked_now)  # 1.1.77: from one read, not two for each locked chat.
         own_locked = locks.own_ids(store)  # LOCKS: a chat's own lock only.
 
         def shown(row: Any) -> dict[str, Any]:
             item = dict(row)
             if item["id"] not in locked_now:
                 return item
-            if lock_view.chat_closed(item["id"]):
+            if item["id"] in shut:
                 item |= {key: "" for key in ("title", "goal", "summary") if key in item}
                 item |= {key: [] for key in ("decisions", "issues") if key in item}
-            item |= {"locked": True, "open": not lock_view.chat_closed(item["id"])}
+            item |= {"locked": True, "open": item["id"] not in shut}
             return item | ({"own_lock": True} if item["id"] in own_locked else {})
 
         return [
@@ -3186,8 +3755,24 @@ def create_app(
             | ({"code_zen": zen_run[row["id"]]} if row["id"] in zen_run else {})
             | ({"temporary": True} if row["id"] in temporary else {})
             for row in (sidebar_reads.threads() if rows is None else rows)
-            if row["bot_id"] not in hidden and row["id"] not in put_away
+            if row["bot_id"] not in hidden and (unlisted or row["id"] not in put_away)
         ]
+
+    def thread_row(thread: str) -> dict[str, Any] | None:
+        """One chat as the sidebar would show it, for a page that has it open and not in its list (archived,
+        or older than the chats listed): its cloud or Fusion model, its presets, its Temporary mark (1.1.77)."""
+        whole = store.thread(thread)
+        rows = list_threads([{key: whole[key] for key in ("id", "bot_id", "title", "goal")}], unlisted=True)
+        return rows[0] if rows else None
+
+    def bot_threads(bots: set[str]) -> list[dict[str, Any]]:
+        """1.1.77: every chat of these bots, newest first, for a phone paired with them (remote_web.phone_threads): the
+        200 newest of the whole PC could hold none of them. Bare rows, without archived chats and Fusion's workers;
+        list_threads dresses the ones that are shown."""
+        hidden = pc_test.hidden_bots(store)
+        with store.db() as db:
+            put_away = chat_archive.ids(db) | temporary_chats.worker_ids(db)
+        return [row for row in sidebar_reads.of_bots(bots) if row["bot_id"] not in hidden and row["id"] not in put_away]
 
     def sidebar_threads(asked: Any) -> tuple[list[dict[str, Any]], bool]:
         """The PC's sidebar (W659b): the ``asked`` newest chats (200 at first, 200 more per
@@ -3217,14 +3802,36 @@ def create_app(
         """The status above for the open chat's poll (W659: one request, not a second one every
         2.5 s): only its version when the page already has it."""
         view = thread_status_view()
+        # 1.1.77 (imcp-9): the outside agents' cloud runs that wait for a yes, while there are any: the page shows their card.
+        listener = getattr(app.state, "imagine_mcp", None)
+        if listener is not None and (waiting := listener.waiting()):
+            view["agents"] = waiting
+        # 1.1.77: the closed locked chats: a window that still shows one as open (locked in another) reads its list again.
+        if shut := lock_view.closed_among(locks.locked_ids(store)) - set(locks.hidden_threads(store)):
+            view["shut"] = sorted(shut)
         version = hashlib.sha256(json.dumps(view, sort_keys=True).encode()).hexdigest()[:16]
         return {"version": version} if since == version else view | {"version": version}
+
+    def waits_for_person(thread: str) -> dict[str, int]:
+        """1.1.77: how many approvals ("asks") and questions ("asked") wait in a chat that works or stopped for one, so the page
+        tells of them in a chat it doesn't show as well. An automation's are told by its runner, a purchase by the Wallet."""
+        try:
+            if approval_modes.automated(store, thread):
+                return {}
+            cards = approval_ids(thread)
+            own = set(cards.pop("wallet_approvals"))
+            asks = sum(len(set(ids) - own) for ids in cards.values())
+        except StateError:  # In Trash.
+            return {}
+        asked = sum(not each.done() for each in coding.questions.get(thread, {}).values()) if coding is not None else 0
+        return ({"asks": asks} if asks else {}) | ({"asked": asked} if asked else {})
 
     def thread_status_view() -> dict[str, Any]:
         replies = sidebar_reads.replies()
         bots = sidebar_reads.reply_bots()  # B1162-158: each chat's bot, so its bot's dot counts unlisted chats too.
         active = {thread for thread, task in list(jobs.items()) if not task.done()} | set(deciding)
         hidden = locks.hidden_threads(store)  # Hide locked companions: no dot, and the version counts none of them.
+        marked = chat_web.unread_threads(store)  # 1.1.77: "Mark as unread".
         with store.db() as db:
             hidden = set(hidden) | temporary_chats.worker_ids(db)  # Fusion 2: no dot for a worker's conversation.
         return {
@@ -3232,7 +3839,9 @@ def create_app(
                 thread: {"busy": thread in active, "reply": replies.get(thread, 0), "bot": bots.get(thread)}
                 # 1.1.66 (GONEPHONE): GONEHERE's count, when there is one, so a list (the phone's too) sees a rewrite.
                 | ({"removed": removals[thread]} if removals.get(thread) else {})
-                for thread in (set(replies) | active) - hidden
+                | ({"marked": True} if thread in marked else {})
+                | (waits_for_person(thread) if thread in active or turn_outcomes.get(thread) == "approval" else {})
+                for thread in (set(replies) | active | marked) - hidden
             }
         }
 
@@ -3354,6 +3963,8 @@ def create_app(
             "folder_talk_off": folder_talk.off_list(store),  # FOLDERTALK: folders turned off.
             "zero_retention": zero_retention.on(store),  # ZDR: new chats start temporary.
             "lock_options": locks.options(store),  # LOCKS: idle_minutes and on_switch (layout.js).
+            # Foldmate credits (cloud_credits.py): null while accounts are closed, "sign_in", "plan" or "ready"; Fusion's first choice; own keys first.
+            "cloud": cloud.credits.page() if cloud is not None else {},
             "csrf": csrf,
             "selection": json.loads(saved[0]) if saved else {},
             "about": {
@@ -3375,6 +3986,9 @@ def create_app(
                 "lock_and_stop": request_shutdown is not None,
                 "portable_recovery": recovery is not None,
                 "recovery_only": recovery_only,
+                "opened_from_copy": getattr(store, "opened_from_copy", None),  # kept_copy.py; this run only.
+                "copy_replaced": getattr(store, "copy_replaced", ""),
+                "drive_left": low_drive.left() if low_drive is not None else None,  # Bytes, only while the drive is nearly full (disk_floor.LowDrive).
                 "screenshot_storage": images is not None,
                 # Foldmate's own update routes (updates_web.py, installed below): the installed
                 # host only, so another build's page never asks for them.
@@ -3454,6 +4068,10 @@ def create_app(
             raise StateError("The developer API is not available in this host")
         return developer
 
+    # The last name load_installed found to be the loaded model's, and until when that is taken as read: a program
+    # that names it on every request doesn't have the model folders read again for each.
+    named_loaded: dict[str, Any] = {}
+
     async def load_installed(requested: str, *, bar: bool = False, standard: bool = False) -> bool:
         """Developer API just-in-time loading (opt-in, like LM Studio), and the chat bar's model
         picker (BARPICK, 2026-10-31): the installed model a
@@ -3465,22 +4083,49 @@ def create_app(
         and a refusal says so as a load does (bug hunt 522: every pick ended "before recovery")."""
         if models is None:
             raise StateError("Model operation is unavailable")
-        catalog = models.catalog(details=True)
-        try:
-            loaded = local_runtime.read_config().get("model")
-        except (OSError, ValueError, KeyError, TypeError):
-            loaded = None
-        running = models.listening() is True
+        controls = models
+        if keeper is not None:
+            await keeper.settled()  # RECOVER: an engine on its way back is up before it is judged.
+
+        def served() -> tuple[Any, bool]:
+            """The loaded model's file, and whether its server answers."""
+            try:
+                file = local_runtime.read_config().get("model")
+            except (OSError, ValueError, KeyError, TypeError):
+                file = None
+            return file, controls.listening() is True
+
+        # Every model folder is walked and headers are read (seconds with many models): in a worker thread, never on
+        # the event loop, where it stopped every reply, window and phone. What is loaded is read after it.
+        def read() -> tuple[dict[str, Any], Any, bool]:
+            return controls.catalog(details=True), *served()
+
+        changes = getattr(controls, "changes", 0)
+        if named_loaded.get("key") == (requested, changes) and time.monotonic() < named_loaded["until"]:
+            loaded, running = await asyncio.to_thread(served)
+            if running and loaded == named_loaded["file"] and getattr(controls, "changes", 0) == changes:
+                return False
+        catalog, loaded, running = await asyncio.to_thread(read)
         choice = jit_choice(catalog, requested, loaded if running else None)
         if choice is None:
+            if running and find_model(catalog, requested) is not None:
+                named_loaded.update(key=(requested, changes), file=loaded, until=time.monotonic() + 60)
             return False
         if standard:
-            # Chunk three: the chat bar's "Load on the standard engine", after the big model engine
-            # (Strata) failed to load this model: the same load without that engine's choice.
-            choice = {key: value for key, value in choice.items() if key != "engine"}
-        require_idle(reviewing=bar, model=bar)
+            # Chunk three: the chat bar's "Load on llama.cpp", after Strata failed to load this
+            # model: the same load, with llama.cpp by name.
+            choice = choice | {"engine": "standard"}
+        # A model only Strata runs: its failure offers no standard engine (the code below; the bar's card).
+        wanted = next((item for item in catalog["models"] if item.get("id") == choice["model_id"]), {})
+        bound = bool(wanted.get("shape") or wanted.get("strata_only"))
+        require_idle(reviewing=bar, model=True)
         manager.context_manager.invalidate_usage()
-        result = await models.change("switch" if running else "load", choice)
+        try:
+            result = await models.change("switch" if running else "load", choice)
+        except ModelLoadError as exc:
+            if bound and exc.code == "big_engine":
+                exc.code = ModelLoadError.code
+            raise
         if result.get("switched") is False and result.get("kept_running"):
             # The guardrail refused before anything was stopped.
             raise StateError(
@@ -3522,7 +4167,7 @@ def create_app(
                     else "."
                 )
             )
-            if result.get("code") == "big_engine":  # The bar offers the standard engine (lens.load_failure).
+            if result.get("code") == "big_engine" and not bound:  # The bar offers the standard engine (lens.load_failure).
                 failed.code = "big_engine"  # type: ignore[attr-defined]
             raise failed
         return True
@@ -3698,10 +4343,14 @@ def create_app(
         task = model_library().tasks[identifier]
         lifecycle.track(task)
 
+    if library is not None:
+        library.started = track_download  # A download the host began itself, once the model's engine was here.
+
     @app.get("/api/model-hub")
     async def model_downloads(request: Request) -> dict[str, Any]:
         authorize(request)
-        return model_library().status()
+        engines = runtime_service.card.moving() if runtime_service is not None and runtime_service.card is not None else []
+        return model_library().status() | {"engines": engines}  # An engine that comes by itself is a download like any other.
 
     @app.post("/api/model-hub/transport")
     async def model_hub_transport(request: Request) -> dict[str, Any]:
@@ -3770,7 +4419,7 @@ def create_app(
         authorize(request)
         data = await body(request)
         return await model_library().readme(
-            data.get("draft_id"), consent=data.get("confirm_network") is True
+            data.get("draft_id"), consent=data.get("confirm_network") is True, pick=data.get("pick")
         )
 
     @app.post("/api/model-hub/card-sampling")
@@ -3795,19 +4444,22 @@ def create_app(
 
         def facts() -> dict[str, Any]:
             summary = local_hardware.summary()
-            machine = model_fit.machine(summary)
+            machine, drivers = model_fit.machine(summary), sensors.drivers()
             return {
                 "cpu_name": summary.get("cpu_name"),
                 "physical_cores": summary.get("physical_cores"),
                 "logical_cpus": summary.get("logical_cpus"),
                 "instruction_sets": monitor.instruction_sets(),
+                "windows": monitor.windows_version(),
                 "ram_bytes": summary.get("ram_bytes"),
+                "ram_installed_bytes": summary.get("ram_installed_bytes"),
                 "gpus": [
                     {
                         "name": gpu.get("name"),
                         "vendor": gpu.get("vendor"),
                         "integrated": bool(gpu.get("integrated")),
                         "vram_bytes": gpu.get("vram_bytes"),
+                        "driver": sensors.driver_name(gpu.get("vendor"), drivers.get(str(gpu.get("name") or "")) or {}),
                     }
                     for gpu in summary.get("gpus") or []
                     if isinstance(gpu, dict)
@@ -3819,9 +4471,40 @@ def create_app(
                 ],
                 "description": model_fit.describe(machine),
                 "largest": model_fit.largest_fit(machine),
+                # 1.1.77, each only where this PC says it (sensors.py): the page leaves out what isn't there.
+                "cuda": sensors.cuda_version(),
+                "ram_kind": sensors.ram_kind(),
+                "drive": models_drive(whole=True),
             }
 
         return await asyncio.to_thread(facts)
+
+    hardware_sensors = sensors.Sensors()
+
+    def models_drive(*, whole: bool = False) -> dict[str, Any] | None:
+        """The drive new models go to: {"letter", "free"}, and with ``whole`` its kind and what the models here take of it."""
+        try:
+            library = model_library()
+            folder = Path(library.destination() or library.home)  # The chosen models folder, else the app's own.
+            while not folder.exists() and folder.parent != folder:
+                folder = folder.parent
+            letter = folder.drive.rstrip(":").upper()
+            found: dict[str, Any] = {"letter": letter if len(letter) == 1 else None, "free": shutil.disk_usage(folder).free}
+            if whole and models is not None:
+                found["kind"] = sensors.drive_kind(letter)
+                # What of it the models take that are on this drive, not those another program keeps elsewhere.
+                here = [model for model in models.catalog()["models"] if Path(model["folder"]).drive.rstrip(":").upper() == letter]
+                found["models"] = sum(model["total_bytes"] for model in here)
+            return found
+        except (OSError, StateError):
+            return None
+
+    @app.post("/api/hardware/refresh")
+    async def hardware_refresh(request: Request) -> dict[str, bool]:
+        """Refresh on Models > Hardware: the next reading is a new one, not the one kept since the start."""
+        authorize(request)
+        local_hardware.refresh()
+        return {"refreshed": True}
 
     @app.get("/api/hardware/usage")
     async def hardware_usage(request: Request) -> dict[str, Any]:
@@ -3836,7 +4519,20 @@ def create_app(
                     pid = int(process["identity"]["pid"]) if process else None
                 except (OSError, ValueError, KeyError, TypeError):
                     pid = None
-            return hardware_monitor.sample(pid) | {"model_running": pid is not None}
+            # 1.1.77: the big model engine holds its memory in a child process (strata.exe), as the Load sheet
+            # counts it; by its server's alone the model's memory was shown as other apps'.
+            sample = hardware_monitor.sample(pid, load_estimate.own_children(pid))
+            # 1.1.77: each card's temperature and watts and the models' drive, read only with this page's own question.
+            drive = models_drive() or {}
+            vendors = {adapter["key"]: adapter.get("vendor_id") for adapter in monitor.adapters()}
+            more = hardware_sensors.read([{"key": gpu["key"], "vendor_id": vendors.get(gpu["key"])} for gpu in sample["gpus"]], drive.get("letter"))
+            sample["gpus"] = [gpu | more["cards"].get(gpu["key"], {}) for gpu in sample["gpus"]]
+            return sample | {
+                "drive_busy": more["drive_busy"],
+                "drive_free": drive.get("free"),
+                "model_ram": load_estimate.own_memory(pid) or None,
+                "model_running": pid is not None,
+            }
 
         return await asyncio.to_thread(read)
 
@@ -3850,12 +4546,28 @@ def create_app(
         authorize(request)
         return await asyncio.to_thread(system_monitor.snapshot, system_sampler)
 
+    # The signed model list (1.1.77, bot_shell/model_feed.py): what is in use, its words, and a look for a newer one.
+    from bot_shell import model_feed_web
+
+    model_feed_web.install(
+        app,
+        authorize=authorize,
+        body=body,
+        language=lambda request: i18n.choose(chat_web.ui_preferences(store).get("language"), request.headers.get("accept-language")),
+        library=model_library,
+    )
+    if model_feed.FEED is not None and library is not None:
+        model_feed.FEED.tor = lambda: library.tor
+
     @app.get("/api/model-hub/machine")
     async def model_machine(request: Request) -> dict[str, Any]:
         """This PC's GPU and memory for the model browser. Local only; no network."""
         authorize(request)
         service = model_library()
-        return await asyncio.to_thread(lambda: service.fit_summary(service.machine()))
+        found = await asyncio.to_thread(lambda: service.fit_summary(service.machine()))
+        if first_runner is not None:
+            await first_runner.keep_up(found)  # The first start's row offers what this list says.
+        return found
 
     @app.post("/api/model-hub/inspect")
     async def inspect_model(request: Request) -> dict[str, Any]:
@@ -3871,11 +4583,24 @@ def create_app(
         data = await body(request)
         if not all(isinstance(data.get(key), str) for key in ("draft_id", "selection_id")):
             raise HTTPException(400, "Choose a reviewed model selection")
-        identifier = model_library().install(
+        # 1.1.77: a design only a newer llama.cpp build reads brings that build first; its progress is /api/runtimes' own.
+        identifier = model_library().get(
             data["draft_id"], data["selection_id"], confirm=data.get("confirm_download") is True
         )
-        track_download(identifier)
-        return {"id": identifier}
+        if identifier:
+            track_download(identifier)
+        return {"id": identifier or ""}
+
+    @app.post("/api/model-hub/pick/install")
+    async def download_pick(request: Request) -> dict[str, str]:
+        """A model of the Recommended list whose files Foldmate pins (1.1.77): the click is the choice, and nothing is looked up."""
+        authorize(request)
+        data = await body(request)
+        # A newer engine it needs comes first (get_pick): then the download's id isn't known yet, and the host starts it.
+        identifier = model_library().get_pick(data.get("id"), confirm=data.get("confirm_download") is True)
+        if identifier:
+            track_download(identifier)
+        return {"id": identifier or ""}
 
     @app.post("/api/model-hub/downloads/{identifier}/{action}")
     async def manage_download(identifier: str, action: str, request: Request) -> dict[str, bool]:
@@ -3899,10 +4624,13 @@ def create_app(
         if models is None:
             raise StateError("Model loading is not enabled in this host")
         try:
-            return await asyncio.to_thread(models.catalog, True)
+            found = await asyncio.to_thread(models.catalog, True)
+            return found | {"models": chat_rank.local(found["models"])}  # Their bars and the card each one wants.
         except (OSError, ValueError, KeyError):
-            raise StateError(
-                "The dedicated inference installation is unavailable or invalid"
+            raise i18n.error(
+                StateError,
+                "error.engine_unreadable",
+                "Foldmate couldn't read its models and engines on this computer. Try again; if this stays, install the engine again under Models > Hardware & runtimes.",
             ) from None
 
     async def installed_catalog(controls: ModelControls) -> dict[str, Any]:
@@ -3911,8 +4639,10 @@ def create_app(
         except StateError:
             raise
         except (OSError, ValueError, KeyError):
-            raise StateError(
-                "The dedicated inference installation is unavailable or invalid"
+            raise i18n.error(
+                StateError,
+                "error.engine_unreadable",
+                "Foldmate couldn't read its models and engines on this computer. Try again; if this stays, install the engine again under Models > Hardware & runtimes.",
             ) from None
 
     @app.post("/api/models/{model_id}/profile")
@@ -3924,7 +4654,7 @@ def create_app(
         catalog = await installed_catalog(models)
         # Metadata only: never changes a running model or calls the inference server.
         # The encrypted write stays on the event loop so lock/shutdown cannot race it.
-        return models.save_profile(model_id, data.get("profile"), catalog)
+        return models.save_profile(model_id, data.get("profile"), catalog, engine=data.get("engine"))
 
     @app.post("/api/models/{model_id}/profile/forget")
     async def forget_model_preset(model_id: str, request: Request) -> dict[str, Any]:
@@ -4057,9 +4787,10 @@ def create_app(
         controls, data = installed_controls(), await body(request)
         chosen = None if data.get("default") is True else data.get("path")
         # The one-click offer makes its folder (imagine_storage.ensure_folder) and removes it again if refused.
+        before = models_folder.record(store)["path"]
         made = data.get("create") is True and isinstance(chosen, str) and imagine_storage.ensure_folder(Path(chosen))
         try:
-            return controls.choose_models_folder(chosen)
+            return controls.choose_models_folder(chosen) | {"before": before}  # For Undo.
         except StateError:
             if made:
                 with contextlib.suppress(OSError):
@@ -4183,7 +4914,8 @@ def create_app(
     async def count_chat_export(request: Request) -> dict[str, int]:
         """How many chats the .zip would hold, for the confirmation before the download."""
         authorize(request)
-        return {"chats": len(await asyncio.to_thread(chat_export_all.chats, store))}
+        chats, locked = await asyncio.to_thread(lambda: (len(chat_export_all.chats(store)), chat_export_all.left_locked(store)))
+        return {"chats": chats} | ({"locked": locked} if locked else {})
 
     @app.get("/api/chats/export.zip")
     async def export_all_chats(request: Request) -> Response:
@@ -4333,8 +5065,10 @@ def create_app(
     @app.post("/api/model/settings")
     async def generation_settings(request: Request) -> dict[str, Any]:
         authorize(request)
+        # 1.1.77: only a model operation holds this up: each request to the model reads them as it starts.
+        if models is not None and models.busy:
+            raise i18n.error(StateError, "tray.model_busy", "A model operation is already in progress")
         data = sampling((await body(request)).get("settings"))
-        require_idle(reviewing=True)
         with store.db() as db:
             db.execute(
                 "INSERT OR REPLACE INTO shell_meta VALUES ('generation-settings',?)",
@@ -4354,13 +5088,20 @@ def create_app(
         try:
             _load, path = await asyncio.to_thread(autoload_request)
         except AutoloadUnavailable as exc:
-            return {"available": False, "reason": str(exc)}
+            # needs_strata: the pill offers Set up Strata where Reload last used model was (pills.js).
+            setup = {"code": exc.code} | i18n.keyed(exc) if exc.code == "needs_strata" else {}
+            return {"available": False, "reason": str(exc)} | setup
         # Ollama's name for its blob may need its manifests read: in a worker thread (355b).
-        return {"available": True, "name": await asyncio.to_thread(model_label, path)}
+        return {"available": True, "name": await asyncio.to_thread(last_label, models, path)}
 
     # The phone's Load my last model: the load it started, kept so it isn't collected and so
     # model_summary can say why it failed; changes: models.changes when it failed (-1: never).
     phone_load: dict[str, Any] = {"task": None, "at": 0.0, "changes": -1}
+
+    def phone_loading() -> bool:
+        """The load the phone started hasn't ended: it reads the model folders (seconds) before ModelControls is busy."""
+        task = phone_load["task"]
+        return task is not None and not task.done()
 
     def coded(exc: StateError, code: str) -> StateError:
         exc.code = code  # type: ignore[attr-defined]
@@ -4378,7 +5119,7 @@ def create_app(
                 "controls_off",
             )
         load, _path = await asyncio.to_thread(autoload_request)  # AutoloadUnavailable: keyed.
-        if models.loading():
+        if models.loading() or phone_loading():
             raise coded(
                 i18n.error(
                     StateError, "model.already_loading", "A model is already loading on this computer."
@@ -4413,6 +5154,27 @@ def create_app(
                 raise HTTPException(400, "Invalid retry option")
             load = without_option(load, data["without"])
         return await models.change("load", load)  # The whole load: the PC's sheet waits for it.
+
+    @app.post("/api/model/sight")
+    async def model_sight(request: Request) -> dict[str, Any]:
+        """GOODSTART (1.1.77, sight.py): what Vision is for the loaded model, asked when a picture is attached. "do": "on" loads
+        the model again with Vision where that is all it takes; "get" (the button's click) fetches its Vision file first; "use"
+        loads the model named as "other" instead. All go on by themselves: the answer is what is going on now."""
+        authorize(request)
+        doing = (await body(request)).get("do")
+        if doing not in (None, "on", "get", "use"):
+            raise HTTPException(400, "Invalid request")
+        sight = manager.sight
+        if sight is None:
+            return {"state": "none"}
+        if doing == "get":
+            lockdown.refuse("downloads")
+        found = await asyncio.to_thread(sight.look) if not (sight.coming() or models.busy) else {"state": "none"}
+        if (doing == "on" and found["state"] == "can") or (doing == "get" and found["state"] in ("fetch", "can")) or (doing == "use" and found.get("other")):
+            if doing == "use":  # The model it named, on the person's click: a load like any other.
+                require_idle(reviewing=True, model=True)
+            lifecycle.track(asyncio.ensure_future(sight.begin(doing, found)))
+        return sight_module.view(sight, found)
 
     @app.post("/api/model/{action}")
     async def model_action(action: str, request: Request) -> dict[str, Any]:
@@ -4510,7 +5272,10 @@ def create_app(
     async def bot_look(bot: str, request: Request) -> dict[str, Any]:
         authorize(request)
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         return {"look": bot_looks.save(store, bot, await body(request))}
 
     @app.post("/api/bots/{bot}/rename")
@@ -4518,7 +5283,10 @@ def create_app(
         """A bot's new name: {name}. A companion's name is its card's (characters.set_card)."""
         authorize(request)
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         if characters.voice_of(store, bot) is not None:
             raise HTTPException(400, "Rename a companion in its card")
         return {"name": store.rename_bot(bot, (await body(request)).get("name"))}
@@ -4621,23 +5389,42 @@ def create_app(
         """W609 (the lead, 2026-11-02: never silently): a hand-over card nobody answered before it
         closed (desktop_service.HAND_OVER_SECONDS) gets its step's record, saying so, and its
         conversation's turn goes on from it, as after Done, to tell the person where the task
-        stopped. Looked for every HAND_OVER_SWEEP seconds."""
+        stopped. Looked for every HAND_OVER_SWEEP seconds.
+        1.1.77: a turn that can't start yet (four conversations working, a model loading) is asked for again at
+        each look, until the conversation goes on by itself or is gone. It ended this watch for good before."""
         assert desktop is not None
+        owed: dict[str, int] = {}  # Conversation: the record its turn goes on from.
         while True:
             await asyncio.sleep(HAND_OVER_SWEEP)
             if lifecycle.closing:
                 continue
             try:
                 timed_out = desktop.hand_overs_timed_out()
-            except (StateError, OSError, sqlite3.Error):
-                continue
+            except Exception:  # Whatever went wrong, the next look comes.
+                timed_out = []
             for thread, _call, record in timed_out:
                 try:
-                    store.append(thread, "specialist", record)
-                except (StateError, StorageQuotaError, StorageWriteError):
+                    owed[thread] = store.append(thread, "specialist", record)
+                except Exception:
                     continue
-                if not thread_busy(thread) and not locks.closed(store, thread):
-                    start(thread)
+            for thread, told in list(owed.items()):
+                try:
+                    if hand_over_waits(thread, told):
+                        start(thread)
+                    del owed[thread]
+                except Exception:
+                    continue  # Refused for now, or storage is busy: the next look tries again.
+
+    def hand_over_waits(thread: str, told: int) -> bool:
+        """Whether a timed-out hand-over's conversation still needs its turn started: not one that works, was
+        answered or written in since its record, is locked or is gone."""
+        with store.db() as db:
+            here = db.execute("SELECT 1 FROM threads WHERE id=?", (thread,)).fetchone()
+            newer = db.execute(
+                "SELECT 1 FROM events WHERE thread_id=? AND id>? AND kind IN ('user','assistant') LIMIT 1",
+                (thread, told),
+            ).fetchone()
+        return bool(here and not newer and not thread_busy(thread) and not locks.closed(store, thread))
 
     async def drop_when_done(thread: str) -> None:
         """A temporary chat left while it works goes once its turn and PC commands end (checked
@@ -4664,7 +5451,10 @@ def create_app(
         if not isinstance(bot_id, str) or not isinstance(goal, str):
             raise HTTPException(400, "Choose a bot and enter a goal")
         if bot_id in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         if workspace not in workspaces.WORKSPACES:
             raise StateError("Choose Chat or Code")
         if workspace == "code" and not workspaces.coding_ready(store, bot_id):
@@ -4746,20 +5536,23 @@ def create_app(
 
     @app.get("/api/threads/{thread}")
     async def thread_view(
-        thread: str, request: Request, after: int = 0, page: int = 0, status: str | None = None
+        thread: str, request: Request, after: int = 0, page: int = 0, status: str | None = None, row: int = 0
     ) -> dict[str, Any]:
         authorize(request)
         cameras = getattr(app.state, "live_camera", None)
         if cameras is not None:
             cameras.opened(thread)  # This window has the chat open: a watch there is seen (watch_together.py).
+        if page:  # Opened, not looked at again: the chats that wait for their name were left (late_titles.py).
+            later.opened(thread)
+        listed = {"row": thread_row(thread)} if row else {}  # The open chat isn't in the page's list (app.js chatRow).
         if not page:
-            data = thread_data(thread, after)
+            data = thread_data(thread, after) | listed
             # The sidebar's working and unread dots ride on the poll (layout.js applyThreadStatus).
             return data if status is None else data | {"thread_status": thread_status_since(status)}
         # Opening a chat (app.js pollAll) reads it whole: up to OPEN_PAGE events a request, with
         # "more" saying whether any are left. A 2,000-message chat took 20 requests, each paying
         # for the rest of this view again (W659: 217 of the 296 ms of its opening).
-        return thread_data(thread, after, max(100, min(page, OPEN_PAGE)))
+        return thread_data(thread, after, max(100, min(page, OPEN_PAGE))) | listed
 
     @app.get("/api/threads/{thread}/reference")
     async def chat_reference_route(thread: str, request: Request) -> dict[str, str]:
@@ -5102,6 +5895,10 @@ def create_app(
             "desktop_live": desktop.live_info(thread) if desktop else None,
             # Its desktop step waits while a paired phone holds control (screen_share.py, W542).
             "desktop_phone_wait": bool(desktop and desktop.phone_waiting(thread)),
+            # 1.1.77: the person took over here; the task waits for Hand back, a message or Stop.
+            "desktop_person_hold": bool(desktop and desktop.person_holds(thread)),
+            # Windows is asking the person for administrator permission for its command (command_admin.py).
+            "desktop_admin_ask": bool(desktop and desktop.admin.asking == thread),
             # The apps it may act in without a first card: the banner's "Can act in".
             "desktop_scope": desktop.scope_names(thread) if desktop else [],
             "runtime_notice": runtime_notices.get(thread),
@@ -5155,6 +5952,8 @@ def create_app(
         data = steps_withheld(thread, data, shut)
         # 1.1.67 (WEBSTEPS): from the handoff as shown, so a closed companion's calls stay out here too.
         data["running_web"] = running_web(thread, data["handoff"], data["busy"])
+        # PSVIEW (1.1.77): the PC commands running now, the background ones after the turn too (command_view.py).
+        data["pc_running"] = desktop.command_views.rows(thread, shut) if desktop is not None else []
         return data
 
     def running_web(thread: str, handoff: dict[str, Any], busy: bool) -> list[dict[str, Any]]:
@@ -5165,6 +5964,7 @@ def create_app(
         if not busy:
             return []
         rows: list[dict[str, Any]] = []
+        waits: dict[str, Any] | None = None  # 1.1.77: how far Tor is, asked once and only for a call that goes over it.
         for item in reversed(handoff.get("unresolved_calls") or []):  # Newest first there.
             tool = item.get("tool")
             if item.get("state") != "running" or tool not in RUNNING_WEB:
@@ -5182,8 +5982,10 @@ def create_app(
                 elif isinstance(value, list):
                     shown[field] = [url[:500] for url in value[:8] if isinstance(url, str)]
             created = call.get("created")
+            if waits is None and startup is not None and research_route.route_for(store, str(tool)) == "tor":
+                waits = startup.tor_waiting() or {}
             rows.append({"call": str(item["id"]), "tool": tool, "created": created if isinstance(created, float) else None,
-                         "arguments": shown})
+                         "arguments": shown} | ({"tor": waits} if waits else {}))
         return rows[-8:]
 
     def handoff_withheld(
@@ -5406,6 +6208,16 @@ def create_app(
                 forget_send(next(iter(recent_sends)))
 
     @app.post("/api/threads/{thread}/messages")
+    async def message_or_hand_back(thread: str, request: Request) -> dict[str, Any]:
+        """A message to a task the person took over hands the computer back with it: it joins that task at its next step."""
+        result = await message(thread, request)
+        if desktop is not None and desktop.person_holds(thread):
+            if result.get("queued") is True and isinstance(result.get("id"), str):
+                with contextlib.suppress(StateError):  # It couldn't join the running reply: it goes right after it.
+                    steer_queued_message(thread, result["id"])
+            desktop.person_hands_back(thread)
+        return result
+
     async def message(thread: str, request: Request) -> dict[str, Any]:
         authorize(request)
         store.thread(thread)
@@ -5485,8 +6297,10 @@ def create_app(
             return
         await asyncio.to_thread(store.flush)
         if store.poisoned:
-            raise StorageWriteError(
-                "Encrypted storage could not be saved. No action should be retried automatically. Check free disk space and access, then restart Foldmate; saved data was not reset."
+            raise i18n.error(
+                StorageWriteError,
+                "error.storage_save_failed",
+                "Foldmate couldn't save to the disk. Check that the drive has free space, then restart Foldmate. What was saved before is still there.",
             )
 
     # W552: when the person last sent a message (time.monotonic(); 0: not yet): a repeat waits
@@ -5518,6 +6332,8 @@ def create_app(
         camera_source: str | None = None,
         scans: Any = None,
         live_view: bool = True,
+        on_screen: bool = False,
+        doc_modes: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Send now, or add to the follow-up queue while a reply is running.
 
@@ -5536,18 +6352,23 @@ def create_app(
         selection, and offered no tool (tool_scope). camera_note: how to read an attached camera picture
         (phone_live_camera.note), kept with the message for the model (history.event_text). carried=True: an
         agent's or a linked chat's message sent from a cautious turn: its own turn is cautious too ("caution":
-        "carried", read by phone_live_camera.CameraTrail).
+        "carried", read by phone_live_camera.CameraTrail). on_screen=True: the text bar's, over this PC's screen on the
+        phone (screen_work.py): kept with the message, so the model knows it is asked to do it on this computer.
         """
         saved_thread = store.thread(thread)
         # C3 review: every path into a chat (the page, the phone, programs, agents, automations, the bar) stops
         # here for a closed locked companion's chat. Ordinary chat and folder locks keep their shipped behaviour.
         if locks.companion_chat_closed(store, thread):
             raise HTTPException(423, CHAT_LOCKED)
+        if characters.voice_of(store, saved_thread["bot_id"]) is not None:
+            account_plan.refuse_companion("message")
         if not (automation or agent or program or camera):
             person_spoke["at"] = time.monotonic()  # W552: a repeat waits a while after it.
             person_spoke_in[thread] = person_spoke["at"]  # Reactions wait a while after it, in this chat.
-        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 8000:
-            raise HTTPException(400, "Message must be 1-8000 characters")
+        # 1.1.77 (auto-10): a run's prompt may be 8,000 characters by itself; run_text adds its notes to it.
+        most = automations.MAX_RUN_TEXT if automation else 8000
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= most:
+            raise refusals.Refused(400, i18n.text("hosterr.message_length", "Message must be 1-8000 characters"))
         if research not in (None, "quick", "deep"):
             raise HTTPException(400, "Research must be quick or deep")
         if route not in (None, "chat", "plan", "build"):
@@ -5566,6 +6387,9 @@ def create_app(
         if route == "build":
             route = None  # Build is a message's ordinary route from here on.
         attachments = attachment_list(supplied)
+        if cloud is not None and cloud.is_cloud(thread):
+            with contextlib.suppress(StateError):  # What it can't answer is said by the turn itself.
+                cloud.live(thread)  # What its provider may get is read as set now, before anything is attached.
         chats = chat_reference.message_references(store, thread, references, cloud)
         if (
             not isinstance(pictures, list | tuple)
@@ -5575,7 +6399,14 @@ def create_app(
             or (pictures and images is None)
             or not all(images and images.is_upload(thread, item) for item in pictures)
         ):
-            raise HTTPException(400, f"Attach at most {image_artifacts.MAX_MESSAGE_IMAGES} images uploaded to this conversation")
+            raise refusals.Refused(
+                400,
+                i18n.text(
+                    "error.pictures_again",
+                    "A message takes at most {count} pictures. If you attached fewer, one of them is gone: attach them again, then send.",
+                    count=image_artifacts.MAX_MESSAGE_IMAGES,
+                ),
+            )
         picked = skills.for_message(store, thread, chosen_skills)
         busy_now = thread in deciding or (thread in jobs and not jobs[thread].done())
         if automation and (busy_now or message_queue.view(thread)["items"]):
@@ -5598,14 +6429,23 @@ def create_app(
         # says so (refused before anything is saved; the draft stays in the box).
         shared = cloud.optins(thread) if cloud is not None else None
         if shared is not None and (attachments or pictures or docs or scans) and "attachments" not in shared:
-            raise cloud_fail("attachments")
+            raise attachments_refused(cloud, thread)
         # Judged by this message's own choice (local_turn): OpenCode Zen's needs no local model.
         choice = {"research": research, "route": route}
         local = local_turn(thread, choice)
-        if local and models and models.busy:
+        # FIRSTQUESTION (1.1.77): the person's message at this PC waits for the first model in the chat's own queue. The
+        # queue keeps words only, so a file is refused before anything is saved (the draft stays in the box).
+        waits = not (phone or automation or agent or program or camera) and first_model_coming(thread, choice)
+        if waits and attachments_or_images:
+            if picked and not (attachments or pictures or docs or chats or scans):
+                raise i18n.error(StateError, "firstrun.skills_wait", "Skills can be used when the model is ready.")
+            raise i18n.error(StateError, "firstrun.files_wait", "Files can be sent when the model is ready.")
+        # RECOVER (1.1.77): an engine that stopped by itself comes back under this message: it waits for it.
+        back = local and not waits and keeper is not None and keeper.coming()
+        if local and not waits and not back and models and models.busy:
             raise StateError("Wait for the model operation to finish before sending messages")
         listening = getattr(models, "listening", None)
-        if local and callable(listening) and listening() is False:
+        if local and not waits and not back and callable(listening) and listening() is False:
             # Nothing is saved: the turn could only fail, and the draft stays with the person.
             raise StateError(
                 "No model is loaded on your PC yet. Load one there, then send."
@@ -5613,7 +6453,10 @@ def create_app(
                 else "No model is loaded yet. Load one from the model picker at the top, then send."
             )
         if saved_thread["bot_id"] in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         active = thread in deciding or (thread in jobs and not jobs[thread].done())
         if isinstance(store, EncryptedStore):
             store.require_turn_space()
@@ -5631,12 +6474,20 @@ def create_app(
             )
         # Rooms: who the message calls, refused in words before anything is saved.
         called, room_fields = room_call(thread, text.strip(), phone=phone, device=device)
-        if active or message_queue.view(thread)["items"]:
+        if active or waits or message_queue.view(thread)["items"]:
             if called is not None and called.added:
-                raise StateError("Wait for the current reply to finish before adding a bot")
+                raise i18n.error(
+                    StateError,
+                    "error.room_wait_reply",
+                    "Wait for the reply to finish, then change who is in this conversation.",
+                )
+            queue_now = message_queue.view(thread)
+            # Behind messages that wait for something else (a restart, a Stop) it waits for the person as they do.
+            first_model = waits and not active and (not queue_now["items"] or queue_now["reason"] == FIRST_MODEL)
             identifier = message_queue.add(
                 thread,
                 text.strip(),
+                pause=FIRST_MODEL if first_model else "",
                 research=research,
                 route=route,
                 phone=phone,
@@ -5653,7 +6504,7 @@ def create_app(
             if documents is None:
                 raise StateError("Documents need the encrypted desktop host")
             refs = documents.bind(
-                thread, docs, manager.context_manager.usage.get(thread), device=device
+                thread, docs, manager.context_manager.usage.get(thread), device=device, modes=doc_modes
             )
         event = (
             {"text": text.strip()}
@@ -5673,6 +6524,7 @@ def create_app(
             | ({"camera_note": camera_note} if camera_note else {})
             | ({"scans": scans} if scans else {})
             | ({"caution": "carried"} if carried else {})
+            | ({"screen": True} if on_screen else {})
             | room_fields
         )
         try:
@@ -5684,13 +6536,17 @@ def create_app(
         # The message, the view's selection and the turn's marker: one encrypted write, saved
         # before the turn starts (the fork's measure, 2026-10-02). Nothing here awaits.
         with store.batch():
+            if thread in emptied or not store.thread(thread)["goal"]:
+                emptied.discard(thread)
+                named_afresh(thread, text.strip())
             message = store.append(thread, "user", event)
             if phone:
                 phone_started(thread, message)  # PHONETURN (1.1.68): its reply reads as this phone may.
             pro_rooms.apply(store, thread, called, message)  # A new member joins with it.
             # A program's message never moves the person's view, and neither does one sent from
-            # the split view's second conversation: the main window reopens where it was.
-            if not program and not keep_selection and not camera:
+            # the split view's second conversation, an automation's run or a linked chat's turn: the
+            # main window reopens where it was.
+            if not (program or keep_selection or camera or automation or agent):
                 with store.db() as db:
                     db.execute(
                         "INSERT OR REPLACE INTO shell_meta VALUES ('selection',?)",
@@ -5700,7 +6556,16 @@ def create_app(
             if camera:
                 camera_turns[thread] = message
         launch_work(thread)
+        started_by[thread] = message
         return {"queued": True, "started": True}
+
+    def named_afresh(thread: str, text: str) -> None:
+        """A chat whose only message was taken back or deleted is named by the message sent now, unless the person named it."""
+        saved = store.thread(thread)
+        goal = str(saved.get("goal") or "")
+        if saved["title"] in {goal[:100], " ".join(goal[:100].split()) or "New chat"} and not auto_titles.named(store, thread):
+            with store.db() as db:
+                db.execute("UPDATE threads SET title=?,goal=? WHERE id=?", (" ".join(text[:100].split()) or "New chat", text, thread))
 
     @app.post("/api/threads/{thread}/context")
     async def measure_context(thread: str, request: Request) -> dict[str, Any]:
@@ -5892,7 +6757,11 @@ def create_app(
         # Approving the card the person saw (agentic controls plan, item 10): if what it
         # says changed since, nothing runs and the page shows it again.
         if approve and version is not None and version != reviewed["version"]:
-            changed = StateError("This approval changed after it was shown. Review it again.")
+            changed = i18n.error(
+                StateError,
+                "error.approval_changed",
+                "This approval changed after it was shown. Look at it again, then decide.",
+            )
             changed.code = "approval_changed"  # type: ignore[attr-defined]
             raise changed
         if approve and amount is not None:
@@ -5946,6 +6815,7 @@ def create_app(
                         "specialist",
                         {"tool": saved["tool"], "response": wallet_session.mask_tree(result)}
                         | ({"task_apps": str(covered)[:200]} if covered is not None else {})
+                        | router.said_of(thread, saved["tool"], saved["args"], result)
                         | trace.stamp(decided=decided, call=trace.span(decided, time.time())),
                     )
                     automation_chat.flush(store, thread, call)  # W552: its marker, after it.
@@ -5999,6 +6869,8 @@ def create_app(
             start(thread)
         elif not data["approve"]:
             continue_round(thread, asked)
+        if command_admin.declined(result):  # Approved here, then no Yes at Windows' own prompt.
+            return {"decided": True, "outcome": "nothing_ran"}
         return {"decided": True, "outcome": result["status"] if result else "denied"}
 
     @app.post("/api/threads/{thread}/goal")
@@ -6027,7 +6899,7 @@ def create_app(
         state = store.goal_state(thread)
         if type(paused) is not bool or state is None:
             raise HTTPException(400, "No goal to pause")
-        store.set_goal_state(thread, state | {"paused": paused})
+        store.set_goal_state(thread, {k: v for k, v in state.items() if k != "stopped"} | {"paused": paused})
         return {"paused": paused}
 
     @app.get("/api/threads/{thread}/goal")
@@ -6037,6 +6909,12 @@ def create_app(
         authorize(request)
         state = store.goal_state(thread)
         return {"goal": state and {"text": store.thread(thread)["goal"]} | state}
+
+    def reworded(exc: ValueError) -> StateError:
+        """A plan's or a kit's refusal as the page's own error, in the page's language (i18n.keyed reads key and vars)."""
+        refused = StateError(str(exc))
+        refused.key, refused.vars = getattr(exc, "key", None), getattr(exc, "vars", {})  # type: ignore[attr-defined]
+        return refused
 
     @app.post("/api/threads/{thread}/kits/scene-starter/plan")
     async def thread_scene_plan(thread: str, request: Request) -> Any:
@@ -6059,17 +6937,181 @@ def create_app(
             locked = True
         assets = not locked and code_local.assets_on(store)
         preview = not locked and code_local.preview_on(store) and code_preview.find_browser() is not None
-        try:
-            plan = scene_plan.compile_plan(
-                body.get("brief"),
+        # The prompt enhancer (1.1.77, 12-10; the owner: "the prompt enhancer is a key priority"): with enhance on, this PC's
+        # loaded chat model first writes a dense scene spec from the one line (scene_enhance), through the same draft
+        # path as Imagine's enhancer: never a cloud model, never loads one, refused while the model is busy. Any failure
+        # leaves the plan as it was without a spec; the reason comes back as spec_status.
+        spec, spec_status = None, None
+        brief = body.get("brief")
+        # What the Prompt enhancer added to the draft, sent while it is as Foldmate wrote it (scene_plan.own_words).
+        notes = body["notes"] if isinstance(body.get("notes"), str) else ""
+        if body.get("mode") == "picture":
+            # PICTURE (1.1.77, 12-11; research/LOKTAR-WHY-WE-FAIL-12-11.md): no Scene Kit. The loaded model writes an
+            # art-directed brief from the one line (scene_picture: the same draft path as below), and the coder writes plain
+            # three.js from the shipped "three" kit. A failed brief is no error: the person's own line goes as the brief.
+            from bot_shell import scene_picture
+
+            if not isinstance(brief, str) or not brief.strip() or len(brief.encode("utf-8")) > scene_plan.MAX_BRIEF_BYTES:
+                raise coded(StateError("Describe the scene in the message box first."), "scene_plan_refused")
+            entry = body.get("entry", scene_plan.DEFAULT_ENTRY)
+            try:
+                entry = scene_plan.entry_path(entry)
+            except ValueError as exc:
+                raise coded(StateError(str(exc)), "scene_plan_refused") from None
+            written: dict[str, Any] = {"status": "skipped", "reason": "off", "brief": None}
+            if body.get("enhance") is True:
+
+                async def ask_picture(chat: list[dict[str, str]], tokens: int) -> str | None:
+                    return await imagine_draft(chat, tokens, scene_picture.SECONDS)
+
+                try:
+                    written = await scene_picture.write_brief(brief, ask_picture)
+                except StateError as exc:  # Busy, or no chat model loaded.
+                    written = {"status": "failed", "reason": str(exc), "brief": None}
+                except Exception:  # noqa: BLE001 -- the enhancer is never in the plan's way
+                    written = {"status": "failed", "reason": "unavailable", "brief": None}
+            text = written["brief"] or brief.strip()
+            brief_path = None
+            if written["brief"]:
+                # PICTUREFIX (12-11): the brief rides beside the entry (brief.md), as a spec does: the preview's art director
+                # judges the frames against it (code_preview.picture_brief), and the person can open it. Never outside the
+                # conversation's project; with no project folder the plan goes without the file.
+                try:
+                    store.ensure_project(thread)
+                    t = store.thread(thread)
+                    bot = store.bot(t["bot_id"])
+                    if t["project_id"] and bot["folder"]:
+                        root = Path(store.project(t["bot_id"], t["project_id"])["root"]).resolve()
+                        target = (root / entry).parent.joinpath(code_preview.BRIEF_FILE).resolve()
+                        if root in target.parents:
+                            await asyncio.to_thread(target.parent.mkdir, parents=True, exist_ok=True)
+                            await asyncio.to_thread(target.write_text, written["brief"] + "\n", "utf-8")
+                            brief_path = target.relative_to(root).as_posix()
+                except (OSError, StateError, KeyError, TypeError):
+                    brief_path = None
+            return {"version": scene_picture.VERSION, "mode": "picture", "profiles": [], "reference": None,
+                    "kit": scene_picture.KIT, "entry": entry, "assets": False, "preview": preview,
+                    "prompt": scene_picture.build_prompt(text, entry, preview),
+                    "brief": written["brief"], "brief_path": brief_path,
+                    "brief_status": {"status": written["status"], "reason": written["reason"]}}
+
+        def compiled(with_spec: dict[str, Any] | None) -> dict[str, Any]:
+            return scene_plan.compile_plan(
+                brief,
                 mode=body.get("mode", "best"),
                 entry=body.get("entry", scene_plan.DEFAULT_ENTRY),
                 assets=assets,
                 preview=preview,
+                spec=with_spec,
+                notes=notes,
             )
+
+        try:
+            plan = compiled(None)  # A brief that can't be planned is refused before the model spends its time on a spec.
         except ValueError as exc:
-            raise coded(StateError(str(exc)), "scene_plan_refused") from None
-        return {key: plan[key] for key in ("version", "mode", "profiles", "reference", "kit", "entry", "assets", "preview", "prompt")}
+            raise coded(reworded(exc), "scene_plan_refused") from None
+        if body.get("enhance") is True and body.get("mode", "best") == "best":
+            from bot_shell import scene_enhance
+
+            async def ask(chat: list[dict[str, str]], tokens: int) -> str | None:
+                return await imagine_draft(chat, tokens, scene_enhance.SECONDS)
+
+            try:  # The person's own words: a draft with the Prompt enhancer's notes would be skipped as "long".
+                own = scene_plan.own_words(brief, notes)
+                written = await scene_enhance.write_spec(own, ask, scene_plan.intent_of(own))
+            except StateError as exc:  # Busy, or no chat model loaded: the plan goes without a spec.
+                written = {"status": "failed", "reason": str(exc), "spec": None}
+            except Exception:  # noqa: BLE001 -- no model path here at all: the enhancer is never in the plan's way
+                written = {"status": "failed", "reason": "unavailable", "spec": None}
+            spec, spec_status = written["spec"], {"status": written["status"], "reason": written["reason"]}
+            if spec is not None:
+                try:
+                    plan = compiled(spec)
+                except ValueError:
+                    spec_status = {"status": "failed", "reason": "too_long"}  # The brief left no room for it.
+        if plan.get("spec_path"):
+            # The spec rides in a file beside the scene's entry (spec.json), in this conversation's project: the coder reads
+            # it, the person can open it. With no project folder, or a path that would leave it, the plan goes without.
+            try:
+                store.ensure_project(thread)
+                t = store.thread(thread)
+                bot = store.bot(t["bot_id"])
+                if not t["project_id"] or not bot["folder"]:
+                    raise OSError("no project folder")
+                root = Path(store.project(t["bot_id"], t["project_id"])["root"]).resolve()
+                target = (root / plan["spec_path"]).resolve()
+                if root not in target.parents:
+                    raise OSError("outside the project")
+                await asyncio.to_thread(target.parent.mkdir, parents=True, exist_ok=True)
+                await asyncio.to_thread(target.write_text, json.dumps(plan["spec"], ensure_ascii=False, indent=1) + "\n", "utf-8")
+            except (OSError, StateError, KeyError, TypeError):
+                plan, spec_status = compiled(None), {"status": "failed", "reason": "no_project"}
+        answer = {key: plan[key] for key in ("version", "mode", "profiles", "reference", "kit", "entry", "assets", "preview", "prompt")}
+        if spec_status is not None:
+            answer |= {"spec": plan["spec"], "spec_path": plan.get("spec_path"), "spec_status": spec_status}
+        if plan["trimmed"]:
+            answer["trimmed"] = True  # The Prompt enhancer's notes didn't fit: the page says so.
+        return answer
+
+    @app.post("/api/code-film-plan")
+    async def code_film_plan(request: Request) -> Any:
+        """AGENTLOOP (1.1.77): the film plan for one brief (film_plan.compile_plan). It calls no model, touches no network and
+        writes nothing; the caller sends the returned prompt. What this PC has decides the workflow: Blender (with Make
+        assets on), a motion-clip video model, the look (Preview the project) and a music model. A film nothing here can make
+        (lockdown, Make assets off, no picture or video model) is refused in words before anything is sent.
+        No conversation is needed: a new Code project's first message (Imagine's Step by step) is the film plan."""
+        authorize(request)
+        from bot_shell import code_blender, code_setup, film_plan, lockdown
+
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        try:
+            locked = lockdown.active()
+        except Exception:  # Lockdown's state can't be read: nothing that writes or runs is offered.
+            locked = True
+        assets = not locked and code_local.assets_on(store)
+        service = getattr(app.state, "imagine", None)
+
+        def has(ability: str) -> bool | None:
+            """Whether a model of this kind is ready here; None when the catalog can't be read (it then lists none)."""
+            try:
+                found = code_setup.rows(service, ability) if service is not None else []
+            except Exception:
+                return None
+            return any(row["installed"] and row["fits"] for row in found) if found else None
+
+        def installed(ability: str) -> bool:
+            return has(ability) is True  # A catalog that can't be read: not offered, never a guess.
+
+        def missing_models(motion: bool) -> bool:
+            """No picture model, or no video model for the clips. Unknown is not missing, and with cloud pictures and
+            video allowed the coder may name a cloud model."""
+            if code_setup.cloud_open(getattr(app.state, "imagine_quick", None)):
+                return False
+            clips = (True,) if motion else (has("video"), has("video_ends"))
+            return has("image") is False or not any(clips) and False in clips
+
+        blender = assets and await asyncio.to_thread(code_blender.find_blender) is not None
+        motion = assets and await asyncio.to_thread(installed, "video_motion")
+        music = assets and await asyncio.to_thread(installed, "music")
+        look = not locked and code_local.preview_on(store)
+        try:
+            plan = film_plan.compile_plan(body.get("brief"), shots=body.get("shots"), blender=blender, motion=motion, look=look, music=music)
+        except ValueError as exc:
+            raise coded(reworded(exc), "film_plan_refused") from None
+        if locked:
+            raise coded(i18n.error(StateError, "codetools.film_lockdown", "Local-only lockdown is on, so a film can't be made until it's off."), "film_unavailable")
+        if not assets:
+            raise coded(i18n.error(StateError, "codetools.film_assets", "Turn on Make assets in the Code tab's Tools first: it makes the film's pictures and clips."), "film_unavailable")
+        if service is None:
+            raise coded(i18n.error(StateError, "phone.imagine_unavailable", "Imagine isn't available on this computer."), "film_unavailable")
+        if await asyncio.to_thread(missing_models, plan["motion"]):
+            raise coded(i18n.error(StateError, "codetools.film_models", "A film needs a picture model and a video model on this PC. Set them up in Imagine first."), "film_unavailable")
+        return {key: plan[key] for key in ("version", "shots", "blender", "motion", "look", "music", "folder", "prompt")}
 
     @app.post("/api/threads/{thread}/kits/{kit}")
     async def thread_add_kit(thread: str, kit: str, request: Request) -> Any:
@@ -6093,9 +7135,7 @@ def create_app(
         try:
             added = await asyncio.to_thread(code_kits.add, project["root"], kit, replace)
         except code_kits.KitError as exc:
-            # Its words in the page's language (i18n.keyed reads key and vars); kit_exists offers Replace (code-setup.js).
-            refused = StateError(exc.message)
-            refused.key, refused.vars = getattr(exc, "key", None), getattr(exc, "vars", {})  # type: ignore[attr-defined]
+            refused = reworded(exc)  # kit_exists offers Replace (code-setup.js).
             raise coded(refused, "kit_exists" if refused.key == "kits.exists" else "kit_refused") from None  # type: ignore[attr-defined]
         if added.get("reused"):
             return added  # Repeated generations do not append duplicate install notices.
@@ -6105,7 +7145,7 @@ def create_app(
             guidance = f" Read {added['guide']} before using its helpers."
         import_note = f" Import map: {imports}." if imports else ""  # A reference pack has no import map of its own.
         store.append(thread, "notice", {
-            "text": f"Added {added['label']} to {added['folder']}/ ({added['files']} files, offline).{import_note}{guidance}",
+            "text": f"{'Updated' if added.get('upgraded') else 'Added'} {added['label']} {'in' if added.get('upgraded') else 'to'} {added['folder']}/ ({added['files']} files, offline).{import_note}{guidance}",
             "kit": added["kit"],
         })
         return added
@@ -6119,7 +7159,7 @@ def create_app(
         if not t["project_id"] or not bot["folder"]:
             return {"available": False}
         project = store.project(t["bot_id"], t["project_id"])
-        from bot_shell import opencode_sessions
+        from bot_shell import native_coder, opencode_sessions
 
         def missing() -> bool:
             try:
@@ -6131,6 +7171,8 @@ def create_app(
             "available": True,
             "folder": bot["folder"],
             "root": project["root"],
+            # Where this project's OpenCode runs: the header says which, a container with no network or this PC (1.1.77).
+            "native": native_coder.enabled(store, project["id"]),
             # Moved, renamed or on a drive that isn't connected: the page offers its new place
             # before a request fails (the fork's 272; batch 273). Off the event loop: a gone
             # network drive can take a while to answer.
@@ -6196,16 +7238,53 @@ def create_app(
     chat_files.install(app, store, authorize=authorize)
     # A board per conversation that the person and the bot both edit (canvas_web.py).
     canvas_web.install(app, store, authorize=authorize, body=body)
-    async def companion_write_line(messages: list[dict[str, str]]) -> str:
+    async def model_known() -> None:
+        """1.1.77: which model is loaded and how its thinking is switched off are learned when a chat measures its request.
+        Right after a model was loaded nothing had: the first one-off request thought its whole answer away. An error here
+        is the request's own to tell."""
+        with contextlib.suppress(Exception):
+            await manager.model.measure([{"role": "user", "content": "."}], [])
+
+    async def companion_write_line(messages: list[dict[str, str]], thread: str) -> str:
         """1.1.35 Write my line (companion_rp.py): the model loaded on this PC drafts the person's next message,
-        thinking off (assist.QuietView, as Quick actions), in the one inference queue. Nothing is sent, saved or
+        thinking off (assist.QuietView, as Quick actions), in the one inference queue. 1.1.77: in a chat that answers from
+        a cloud model that one writes it, as it writes the replies; it asked for a model on this PC. Nothing is saved or
         logged."""
         from bot_shell.assist import QuietView  # noqa: PLC0415
 
+        if cloud is not None and cloud.is_cloud(thread):
+            written = await cloud.model(thread).complete([dict(message) for message in messages], [])
+            return str(written.get("content") or "")
         if await assist_model_ready() is not None:
-            raise StateError("Load a model to write your line")
+            raise i18n.error(
+                StateError,
+                "error.chat_model_first",
+                "This needs a chat model. Load one first, then try again.",
+            )
+        await model_known()
         view = QuietView(manager.model, companion_rp.LINE_TOKENS)
         reply = await router.inference.run(lambda: view.complete(messages, []))
+        content = reply.get("content") if isinstance(reply, dict) else None
+        return str(content or "")
+
+    async def companion_written(messages: list[dict[str, str]], pick: Any, shape: dict[str, Any] | None = None) -> str:
+        """1.1.77 (companion_draft.py): a companion written from the person's idea, by the cloud model picked for the new
+        chat (as Lens asks one: its monthly limit and the lockdown hold), else by the model loaded on this PC, thinking
+        off, in the one inference queue. Nothing is saved or logged."""
+        from bot_shell import cloud_web as picks
+        from bot_shell import companion_draft
+        from bot_shell.assist import QuietView  # noqa: PLC0415
+
+        chosen = picks.new_chat_pick(pick)
+        if chosen is not None:
+            if cloud is None:
+                raise StateError("Cloud models are not available on this computer")
+            return await cloud.lens_reply(chosen["provider"], chosen["model"], messages)
+        if await assist_model_ready() is not None:
+            raise companion_draft.no_model()
+        await model_known()
+        view = QuietView(manager.model, companion_draft.TOKENS)
+        reply = await router.inference.run(lambda: view.complete(messages, [], shape))
         content = reply.get("content") if isinstance(reply, dict) else None
         return str(content or "")
 
@@ -6219,6 +7298,8 @@ def create_app(
         # 1.1.23: a character's switch adds web research, desktop control and PC commands (approvals apply).
         power_tools=lambda: {t.name for t in router.tools.values() if t.family in ("browser", "desktop", "shell")},
         write_line=companion_write_line,
+        write_companion=companion_written,
+        voices=lambda: getattr(app.state, "voice_engines", None),
     )
 
     @app.get("/api/bots/{bot}/tree")
@@ -6233,7 +7314,11 @@ def create_app(
                 project_files.listing, Path(saved["folder"]), path[:1024]
             )
         except (ValueError, OSError):
-            raise StateError("That folder is not available in this project") from None
+            raise i18n.error(
+                StateError,
+                "error.file_gone_here",
+                "That file or folder can't be opened. It may have been moved, renamed or deleted, or another program is using it.",
+            ) from None
 
     async def tidy_toasts(action: str, thread: str | None = None) -> None:
         """Foldmate's toasts out of Windows' notification history (Inspector's privacy review):
@@ -6256,10 +7341,102 @@ def create_app(
         except Exception:  # An unreadable profile: the browser's notification instead.
             return False
 
+    told: set[str] = set()  # The chats a notification has named since this start.
+
+    def unnamed(thread: str) -> bool:
+        """1.1.77: whether no notification of this chat, its automation's and its countdown's too, may say a name: a temporary
+        chat, one with a lock (its own, its folder's or its companion's; open or not, for Windows keeps the text, readable,
+        for an hour, also when the chat has closed), and any while Foldmate waits for its startup password."""
+        return lock_view.app_locked() or temporary_chats.temporary(store, thread) or locks.locked(store, thread)
+
+    def toasts_shut() -> None:
+        """A chat that is locked takes the notification that named it before out of Windows' history."""
+        toasts, shut = getattr(app.state, "toasts", None), lock_view.closed_among(told) if told else set()
+        if toasts is None or not shut:
+            return
+        told.difference_update(shut)
+
+        def remove() -> None:
+            for thread in shut:
+                with contextlib.suppress(OSError):
+                    toasts.remove(thread)
+
+        threading.Thread(target=remove, name="toasts-shut", daemon=True).start()  # Each may wait for Windows.
+
+    locks.on_shut(store, toasts_shut)
+
+    def host_toast(kind: str, title: str, thread: str, refused: Callable[[], None] | None = None) -> bool:
+        """Foldmate's own toast sent from here, so it arrives even when the window is hidden or closed to the tray:
+        whether it was sent. Nothing is sent when the person turned notifications off. ``refused``: Windows didn't
+        show it (called from a worker thread)."""
+        toasts = getattr(app.state, "toasts", None)
+        if toasts is None or not native_notifications():
+            return False
+        try:
+            names = chat_web.ui_preferences(store).get("notification_names") is not False
+        except Exception:
+            names = True
+        language = tray_language()  # As the tray's: no page's request says the browser's here.
+        if unnamed(thread):
+            names, title = False, ""
+        if thread in locks.hidden_threads(store):  # Hide locked companions: no notification at all.
+            return False
+        if names:
+            told.add(thread)
+
+        def show() -> None:
+            try:
+                toasts.show(kind, title, thread, language, names)
+            except (OSError, ValueError):
+                if refused is not None:
+                    refused()
+
+        asyncio.get_running_loop().run_in_executor(None, show)
+        return True
+
     def purchase_ping(thread: str) -> None:
-        """A purchase card waits on this PC (round 06, Wallet W5): Foldmate's own toast, its heading
-        only, sent from here so it arrives even when the window is hidden. It names no merchant,
-        amount or card, and nothing is sent when the person turned notifications off."""
+        """A purchase card waits on this PC (round 06, Wallet W5): the toast's heading only. It names no merchant,
+        amount or card."""
+        host_toast("purchase", str(store.thread(thread)["title"]), thread)
+
+    if wallet_tools is not None:
+        wallet_tools.ping = purchase_ping
+
+    def timer_ping(thread: str, name: str, late: bool) -> None:
+        """1.1.77 (auto-8, timers.py): a chat's countdown ended: its name, unless the chat has a lock (unnamed)."""
+        with locks.phone_view(None):  # The PC's openings, whoever's call found it ended.
+            host_toast("timer_late" if late else "timer", name, thread)
+
+    timers.alert_when_ended(store, native_notifications, timer_ping)
+
+    def agent_ping(name: str | None) -> None:
+        """1.1.77 (imcp-9): an outside agent's cloud run waits for the person's yes: Foldmate's own toast, seen from another
+        app too, with the agent's name (none while the app is locked or names are off), never the prompt, the model or the
+        price. A click only opens Foldmate, where the card asks. ``None``: nothing waits any more, so the toast goes."""
+        toasts = getattr(app.state, "toasts", None)
+        if toasts is None or (name is not None and not native_notifications()):
+            return
+        try:
+            ui = chat_web.ui_preferences(store)
+        except Exception:  # The heading falls back to English.
+            ui = {}
+        language = i18n.choose(ui.get("language"), None)
+        names = ui.get("notification_names") is not False and not lock_view.app_locked()
+
+        def tell() -> None:
+            with contextlib.suppress(OSError, ValueError):
+                if name is None:
+                    toasts.remove(AGENTS_TOAST)
+                else:
+                    toasts.show("approval", name if names else "", AGENTS_TOAST, language, names)
+
+        asyncio.get_running_loop().run_in_executor(None, tell)
+
+    opens: dict[str, dict[str, Any]] = {}  # What a click on "Your clip is ready" opens, by its part of Foldmate.
+
+    def work_toast(kind: str, name: str, part: str, one: work_notice.Ended) -> None:
+        """Something long is ready (work_notice.py, on a thread of its own: ``name`` is a model's). Off with the notifications; no name with names
+        off, while Foldmate is locked, or for something in a locked folder."""
         toasts = getattr(app.state, "toasts", None)
         if toasts is None or not native_notifications():
             return
@@ -6267,22 +7444,38 @@ def create_app(
             ui = chat_web.ui_preferences(store)
         except Exception:  # The heading falls back to English.
             ui = {}
-        language = i18n.choose(ui.get("language"), None)
-        names = ui.get("notification_names") is not False
-        title = str(store.thread(thread)["title"])
-        if locks.companion_chat_closed(store, thread):  # C3 review: a closed companion's chat is never named.
-            names, title = False, ""
-        if thread in locks.hidden_threads(store):  # Hide locked companions: no notification at all.
-            return
+        folders = getattr(getattr(app.state, "imagine", None), "folders", None)
+        shut = one.item is not None and folders is not None and folders.where(one.item) is not None
+        names = ui.get("notification_names") is not False and not lock_view.app_locked() and not shut
+        opens[part] = (
+            {"view": "models"} if part == work_notice.MODEL
+            else {"view": "imagine"} | ({"private": True} if one.private else {}) | ({"item": one.item} if one.item else {})
+        )
+        with contextlib.suppress(OSError, ValueError):
+            toasts.show(kind, name, part, i18n.choose(ui.get("language"), None), names)
 
-        def show() -> None:
-            with contextlib.suppress(OSError, ValueError):
-                toasts.show("purchase", title, thread, language, names)
+    def opens_for(part: str) -> bool:
+        """A notification was clicked: whether it was one of these. The page asks what to open when it gets focus."""
+        if part not in (work_notice.IMAGINE, work_notice.MODEL):
+            return False
+        app.state.open_view = opens.get(part, {"view": part}) | {"until": time.monotonic() + 15.0}
+        return True
 
-        asyncio.get_running_loop().run_in_executor(None, show)
+    app.state.work_toast, app.state.opens_for = work_toast, opens_for
 
-    if wallet_tools is not None:
-        wallet_tools.ping = purchase_ping
+    @app.post("/api/attention/here")
+    async def attention_here(request: Request) -> dict[str, bool]:
+        """The page says whether it is in front and which part of Foldmate is open, so what the person is looking at isn't
+        told by a notification too (work_notice.py). Nothing of it is kept."""
+        authorize(request)
+        data = await body(request)
+        front, part = data.get("front"), data.get("part")
+        if set(data) != {"front", "part"} or type(front) is not bool or not isinstance(part, str):
+            raise StateError("That request isn't valid")
+        notices = getattr(app.state, "work_notices", None)
+        if notices is not None:
+            notices.here(front, part[:20])
+        return {"noted": notices is not None}
 
     @app.post("/api/attention")
     async def attention(request: Request) -> dict[str, bool]:
@@ -6300,8 +7493,6 @@ def create_app(
             "automation_failed",
             "automation_reminder",
         }:
-            from bot_shell import automations
-
             identifier = data.get("automation")
             saved = (
                 automations.records(store).get(identifier) if isinstance(identifier, str) else None
@@ -6311,36 +7502,39 @@ def create_app(
             thread, title = saved.get("thread"), str(saved.get("name") or "")
             if not isinstance(thread, str) or not thread:
                 return {"shown": False}  # Never run yet: nothing to open.
+            if native_notifications() and app.state.automations.told_already(identifier, saved):
+                return {"shown": True}  # 1.1.77 (auto-1): the runner showed it when the run ended.
         else:
             thread = data.get("thread")
-            known = kind in {"reply", "approval", "hand_over"}  # W609: a hand-over says "Your turn".
+            known = kind in {"reply", "approval", "question", "hand_over"}  # W609: a hand-over says "Your turn".
             if set(data) != {"thread", "kind"} or not isinstance(thread, str) or not known:
                 raise StateError("Choose a conversation, and reply or approval")
-            if kind == "reply" and turn_outcomes.get(thread) == "stopped":
+            if kind in {"reply", "question"} and turn_outcomes.get(thread) == "stopped":
                 # Stopped (Take over, Stop, Ctrl+Alt+Esc): no reply to announce, and the page
                 # shows no browser notice either (VM test, 2026-10-21: "Reply ready").
                 return {"shown": False, "stopped": True}
             title = str(store.thread(thread)["title"])
+        if thread in locks.hidden_threads(store):  # Hide locked companions: no notification at all, the page's own neither.
+            return {"shown": False, "stopped": True}
         toasts = getattr(app.state, "toasts", None)
-        if toasts is None or not native_notifications():
-            return {"shown": False}
         try:
             ui = chat_web.ui_preferences(store)
         except Exception:  # The heading falls back to English.
             ui = {}
-        language = i18n.choose(ui.get("language"), request.headers.get("accept-language"))
         names = ui.get("notification_names") is not False  # Off: "Foldmate", not the title.
-        if names and temporary_chats.temporary(store, thread):
-            names = False  # A temporary chat's title never reaches Windows' history (TEMPCHAT).
-        if locks.companion_chat_closed(store, thread):
-            # C3 review: a closed companion's chat (its automation's too) is never named: "Foldmate".
+        if unnamed(thread):
             names, title = False, ""
-        if thread in locks.hidden_threads(store):  # Hide locked companions: no notification at all.
-            return {"shown": False}
+        # 1.1.77: the page shows the browser's own instead, which names it no more than this one would.
+        refused = {"shown": False} | ({} if names else {"unnamed": True})
+        if toasts is None or not native_notifications():
+            return refused
+        language = i18n.choose(ui.get("language"), request.headers.get("accept-language"))
+        if names:
+            told.add(thread)
         try:
             await asyncio.to_thread(toasts.show, kind, title, thread, language, names)
         except (OSError, ValueError):
-            return {"shown": False}
+            return refused
         return {"shown": True}
 
     @app.post("/api/attention/opened")
@@ -6382,6 +7576,7 @@ def create_app(
             {"thread": thread if isinstance(thread, str) else None}
             | ({"view": wanted} if wanted else {})
             | ({"item": item} if isinstance(item, str) else {})
+            | ({"private": True} if wanted == "imagine" and isinstance(view, dict) and view.get("private") is True else {})
             | kept
             | ({"handoff": True} if isinstance(thread, str) and handed == thread else {})
         )
@@ -6405,6 +7600,8 @@ def create_app(
                 store, thread
             ):
                 approval_modes.remember(store, thread, chosen)
+            if chosen == "full" and not chat_web.ui_preferences(store)["full_access_known"]:
+                chat_web.save_ui_preferences(store, {"full_access_known": True})  # Its question is asked once.
             if chosen != before:
                 # Keyed (batch 273); its English keeps the first words the pages match.
                 said = i18n.text(
@@ -6479,6 +7676,24 @@ def create_app(
         await desktop_service().bring_forward(thread)
         return {"front": True}
 
+    @app.post("/api/threads/{thread}/desktop-hold")
+    async def desktop_hold(thread: str, request: Request) -> dict[str, Any]:
+        """Take over (on) and Hand back (off) at this PC, with one meaning here and on the phone: the task waits, only Stop
+        ends it."""
+        authorize(request)
+        store.thread(thread)
+        data = await body(request)
+        if set(data) != {"on"} or type(data["on"]) is not bool:
+            raise StateError("Choose on or off")
+        said = ""
+        if not data["on"]:
+            desktop_service().person_hands_back(thread)
+        elif not thread_busy(thread):
+            raise i18n.error(StateError, "desktop.nothing_to_take_over", "Nothing is running in this chat now.")
+        else:
+            said = await desktop_service().person_takes(thread)
+        return {"held": desktop_service().person_holds(thread), "said": said}
+
     @app.post("/api/threads/{thread}/desktop-scope/clear")
     async def desktop_scope_clear(thread: str, request: Request) -> dict[str, bool]:
         authorize(request)
@@ -6490,7 +7705,10 @@ def create_app(
     async def bot_prompt(bot: str, request: Request) -> dict[str, bool]:
         authorize(request)
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         data = await body(request)
         text, seq = data.get("text"), data.get("seq")
         if not isinstance(text, str):
@@ -6542,6 +7760,16 @@ def create_app(
         }
 
     def model_sampling(model: str | None) -> dict[str, Any] | None:
+        """turn_sampling, without the settings the loaded model's engine ends a request over (1.1.77: NemoChonk's takes no
+        repeat, presence or frequency penalty and no logit bias, whatever a preset or the general settings say)."""
+        settings = turn_sampling(model)
+        name, refused = getattr(manager.model, "refused", (None, ()))
+        if not refused or name != model:
+            return settings
+        given = settings if settings is not None else manager.model.generation_settings or {}
+        return {key: value for key, value in given.items() if key not in refused}
+
+    def turn_sampling(model: str | None) -> dict[str, Any] | None:
         """This conversation's preset, else the loaded model's, else None (general settings). A camera reaction's
         turn (camera_reactions.py, the review's M2) answers in at most camera_reactions.MAX_TOKENS tokens, whatever
         those say: the same settings with a smaller answer limit (LocalModel reads it as it reads any preset's)."""
@@ -6551,6 +7779,8 @@ def create_app(
         # (companion_rp.RP_SAMPLING: DRY and a min-p floor) where the person's settings leave them at 0.
         if turn is not None and chat_presets.settings(store, inference_presets(), turn) is None and companion_rp.roleplay_chat(store, turn):
             chosen = companion_rp.with_rp_sampling(chosen if chosen is not None else manager.model.generation_settings or {})
+        if turn is not None and companion_scene.short_thought(store, turn):  # SAMEFRONT (companion_scene.LEVEL_FIRST).
+            chosen = dict(chosen if chosen is not None else manager.model.generation_settings or {}) | companion_scene.SHORT_THOUGHT
         if turn is None or not camera_reacting(turn):
             return chosen
         settings = dict(chosen if chosen is not None else manager.model.generation_settings or {})
@@ -6580,6 +7810,7 @@ def create_app(
     manager.model.model_settings = model_sampling
     # 1.1.42: a reaction's or a quiet moment's reply that hits its short limit ends at its last whole sentence.
     manager.cap_tidy = camera_reacting
+    manager.engine_ran = getattr(models, "engine_ran", None)
     # Structured output (chat_schema.py): the conversation's response_format for its replies.
     manager.structured_output = lambda thread: chat_schema.response_format(store, thread)
     # Skills the person chose (bot, conversation, this message): added to the system prompt.
@@ -6614,7 +7845,7 @@ def create_app(
     # Read ahead the prompt every new chat starts with (round 06): after a model loads, after a
     # bot's prompt or memory changes, and when a turn ends. It yields to any other request.
     prewarm = prompt_warm.PromptWarm(
-        manager, enabled=warm_enabled, idle=warm_idle, track=lifecycle.track
+        manager, enabled=warm_enabled, idle=warm_idle, track=lifecycle.track, keeps_chats=local_runtime.keeps_chats
     )
 
     def ahead_eligible(thread: str) -> bool:
@@ -6653,11 +7884,12 @@ def create_app(
     listeners = getattr(models, "loaded_listeners", None)
     if isinstance(listeners, list):
         listeners.append(prewarm.loaded)
-    # An automation's conversation: desktop, PC commands and OpenCode withheld, every action
-    # asks (router.py, approval_modes.py, automations.py).
+    # An automation's conversation: the Wallet, OpenCode and whatever starts more runs withheld
+    # (router.py, automations.py).
     manager.router.automated = lambda thread: approval_modes.automated(store, thread)
-    # A conversation a program started through the Foldmate API: every tool, every action asks.
-    manager.router.always_ask = lambda thread: approval_modes.program_conversation(store, thread)
+    # A conversation a program started through the Foldmate API (every tool, every action asks), and a
+    # Code project automation's run (only what the person listed for it).
+    manager.router.always_ask = lambda thread: approval_modes.always_asks(store, thread)
     # Approve for me's reviewer (auto_review.py): this PC's model only, holding the one model
     # slot as a reply does and waiting its turn within auto_review.SECONDS; otherwise the card.
     manager.router.review_on = lambda: chat_web.ui_preferences(store).get("auto_review") is True
@@ -6699,8 +7931,18 @@ def create_app(
     # PC only. Keys stay in cloud-models.dpapi beside the profile, out of its backups.
     if cloud is None and not recovery_only:
         cloud = CloudModels(store, CloudVault(Path(store.path).parent))
+    cloud_keeper = None
+    if cloud is not None and cloud_public is not None:
+        # The installed host only, as zen_reader: a test host never reads a public list or asks a provider by itself.
+        from bot_shell import cloud_lists
+
+        cloud.lists.public = cloud_public
+        cloud_keeper = cloud_lists.Keeper(
+            cloud, zen=functools.partial(zen_models.keep_current, store, zen_reader) if coding is not None else None
+        )
     if cloud is not None:
         manager.cloud = cloud
+        app.state.cloud_credits = cloud.credits  # Imagine's models paid with Foldmate credits come from the same list.
         manager.router.cloud_optins = cloud.optins
         if coding is not None:
             coding.cloud = cloud  # A Code-tab project linked to a cloud model (code_cloud.py).
@@ -6730,6 +7972,9 @@ def create_app(
         if models is not None and callable(getattr(models, "listening", None)):
             manager.fusion.ready = lambda: models.listening() is not False
         manager.router.register_fusion(manager.fusion.tools())
+        if desktop is not None:  # 1.1.77: what a worker changed is the person's to undo with its lead's turn.
+            manager.fusion.keep = desktop.pc_undo.wrote
+            desktop.pc_undo.owner = manager.fusion.image_thread
         if coding is not None:
             from bot_shell import code_cloud_web
 
@@ -6740,14 +7985,14 @@ def create_app(
 
         # Where a Code project's OpenCode runs: the container, or this PC as the person
         # (docs/OPENCODE_UPGRADES_DESIGN_2026-10-06.md, B); set on the PC only.
-        native_coder.install(app, store, authorize=authorize, body=body)
+        native_coder.install(app, store, authorize=authorize, body=body, coding=coding)
         # OpenCode Zen's free models for a project (zen_models.py): the coding service alone.
         code_cloud_web.install_zen(app, store, coding, authorize=authorize, body=body)
         # The Code composer's Tools rows for OpenCode: Local only, web search, MCP connections.
         from bot_shell import code_tools_web
 
         code_tools_web.install(
-            app, store, coding, domains, authorize=authorize, body=body, describe=manager.describe_picture
+            app, store, coding, domains, authorize=authorize, body=body, describe=functools.partial(manager.describe_picture, coding=True)
         )
         # OpenCode for Windows and ripgrep, on the person's click: the same Tor-or-direct
         # switch as model and engine downloads (Models).
@@ -6755,6 +8000,14 @@ def create_app(
             tor=(lambda: library.tor) if library is not None else (lambda: True)
         )
         native_tools.install(app, tools, authorize=authorize)
+        app.state.coder_programs = coding.programs = tools  # Its download, for keep_awake and for a first task.
+        # SCULTA (1.1.77): Sculta and the Node that runs it, for build_model, on the person's click, the same switch.
+        from bot_shell import sculta_tools
+
+        sculta_tools.install(
+            app, sculta_tools.ScultaTools(tor=(lambda: library.tor) if library is not None else (lambda: True)),
+            authorize=authorize,
+        )
     # The Wallet & passwords page (wallet_web.py): the PC's own page, one Wallet per profile folder.
     # Nothing is opened until the person sets it up or unlocks it; lockdown does not pause it.
     if wallet is not None:  # The host's one Wallet (above): the page and the tools share it.
@@ -6763,6 +8016,20 @@ def create_app(
     # The canvas tools only in a conversation that has a canvas (canvas.py): other chats never
     # carry their schemas. Desktop tools newer than a bot's desktop control come with it
     # (desktop_service.offers): desktop control is one switch, and each tool still asks by mode.
+    def pictures_offered() -> Any:
+        """Imagine as a reply asks it: the last answer, never a catalog read on the event loop (picture_offer.py)."""
+        quick, kept = getattr(app.state, "imagine_quick", None), getattr(app.state, "picture_offer", None)
+        if quick is not None and hasattr(quick, "_listed") and (kept is None or kept.quick is not quick):
+            kept = app.state.picture_offer = picture_offer.Offer(quick)
+        return quick if quick is None or kept is None else kept
+
+    async def before_tools() -> None:
+        kept = pictures_offered() if lean_context() == 2 else None
+        if isinstance(kept, picture_offer.Offer):
+            await kept.ready()
+
+    manager.before_tools = before_tools
+
     def offered(thread: str, tool: Any) -> bool:
         if tool.family in fusion_module.FAMILIES:  # Fusion: only where it is on, by who leads.
             return manager.fusion is not None and manager.fusion.offers(thread, tool)
@@ -6816,9 +8083,7 @@ def create_app(
         if tool.family == "imagine":
             # W713: pictures by chatting, at LEANCONTEXT 2 only, on a host with Imagine and a picture
             # model, where imagine_chat allows.
-            return lean_context() == 2 and imagine_chat.offered(
-                store, thread, getattr(app.state, "imagine_quick", None)
-            )
+            return lean_context() == 2 and imagine_chat.offered(store, thread, pictures_offered())
         return desktop is not None and desktop.offers(thread, tool)
 
     manager.router.offered = offered
@@ -6828,7 +8093,7 @@ def create_app(
     # Chunk three: a chat that can't make pictures says where they are made (imagine_chat.hint), at LEANCONTEXT 2
     # as the tool itself.
     manager.pictures_hint = lambda thread: (
-        imagine_chat.hint(store, thread, getattr(app.state, "imagine_quick", None)) if lean_context() == 2 else ""
+        imagine_chat.hint(store, thread, pictures_offered()) if lean_context() == 2 else ""
     )
     # W552: an automation's change leaves its marker after its step (automation_chat.flush).
     manager.router.after_record = lambda thread, call: automation_chat.flush(store, thread, call)
@@ -6850,9 +8115,16 @@ def create_app(
         name = (await body(request)).get("name")
         model = getattr(manager.model, "model_name", None)
         if not isinstance(model, str) or not model:
-            raise StateError("Load a model first; the preset is remembered for that model")
+            raise i18n.error(
+                StateError,
+                "error.preset_needs_model",
+                "Load a model first. The preset is kept for that model.",
+            )
         if name is not None and name not in inference_presets():
-            raise HTTPException(400, "Choose a saved preset")
+            raise refusals.Refused(
+                400,
+                i18n.text("error.preset_gone", "That preset isn't there any more. Choose another one."),
+            )
         bindings = preset_bindings()
         if name is None:
             bindings.pop(model, None)
@@ -6898,7 +8170,10 @@ def create_app(
         name = (await body(request)).get("name")
         presets = inference_presets()
         if not isinstance(name, str) or name not in presets:
-            raise HTTPException(400, "Choose a saved preset")
+            raise refusals.Refused(
+                400,
+                i18n.text("error.preset_gone", "That preset isn't there any more. Choose another one."),
+            )
         del presets[name]
         with store.db() as db:
             db.execute(
@@ -6937,7 +8212,11 @@ def create_app(
         # times out, or a concurrent Send now, would leave it reordered or promote another
         # draft. resume_queue consumes exactly this id after the wait (Codex queue review).
         if not any(item["id"] == identifier for item in message_queue.view(thread)["items"]):
-            raise StateError("Queued message already sent or unavailable in this conversation")
+            raise i18n.error(
+                StateError,
+                "error.queued_gone",
+                "That message isn't waiting any more: it was sent or removed.",
+            )
         task = jobs.get(thread)
         if task is not None and not task.done():
             if steer:
@@ -7220,32 +8499,141 @@ def create_app(
         if lifecycle.closing:
             raise HTTPException(423, "Foldmate is quitting")
         queued = queued_choice(thread, identifier)
+        if not phone and queued is not None and first_model_coming(thread, queued):
+            # FIRSTQUESTION: Resume or Send now while the first model is still on its way (after a restart, say) is the
+            # person's word to send it then.
+            message_queue.pause(thread, FIRST_MODEL)
+            return {"started": False}
         check_capacity(thread, queued)
         model_ready(thread, choice=queued)
         if has_pending(thread):
-            raise StateError("Resolve the pending approval before resuming queued messages")
+            raise i18n.error(
+                StateError,
+                "error.approval_before_queue",
+                "An approval is waiting. Answer it first, then the queued messages can go on.",
+            )
         if isinstance(store, EncryptedStore):
             store.require_turn_space()
         if phone:  # PHONETURN (1.1.68): the phone that resumes (or sends now) starts this turn.
             first = identifier or next(iter(message_queue.view(thread)["items"]), {}).get("id")
             phone_started(thread, first)
         if not message_queue.advance(thread, resume=True, phone=phone, identifier=identifier, picture=picture):
-            raise StateError("No queued messages remain")
+            raise i18n.error(StateError, "error.queue_empty", "No messages are waiting any more.")
         # advance already saved the message and the running marker in one write; start()
         # would write the same marker and encrypt the whole profile a second time.
         runtime_notices.pop(thread, None)
         launch_work(thread)
         return {"started": True}
 
+    def send_first_question(thread: str) -> None:
+        """FIRSTQUESTION (1.1.77): one chat's waiting messages, now that a model is here. The first one's turn starts and
+        the rest follow it as any queue does. A chat that closed, or was given a cloud model meanwhile, keeps its words:
+        they wait for the person."""
+        if locks.closed(store, thread) or queued_companion_closed(thread):
+            pause_queue(thread, "Locked. Open it to resume.")
+        elif not local_turn(thread, queued_choice(thread, None)):
+            pause_queue(thread, "Review the last result or approval before resuming.")
+        else:
+            resume_queue(thread)
+
+    async def send_first_questions() -> None:
+        """Every chat whose queue waits for the first model, each once: advance() takes a message and clears the reason in
+        one write. More chats than can work at once (check_capacity) wait their turn here."""
+        while not lifecycle.closing:
+            while models.busy and not lifecycle.closing:  # The load that made this call is just ending.
+                await asyncio.sleep(0.05)
+            for thread in message_queue.for_first_model():
+                try:
+                    send_first_question(thread)
+                except HTTPException as exc:
+                    if exc.status_code != 429:
+                        pause_queue(thread, "Review the last result or approval before resuming.")
+                except (StateError, OSError):
+                    if getattr(models, "listening", lambda: None)() is False:
+                        return  # Ejected again: the next model that loads takes them.
+                    pause_queue(thread, "Review the last result or approval before resuming.")
+            if not message_queue.for_first_model():
+                return
+            await asyncio.sleep(1)
+
+    first_questions: list[asyncio.Task[None]] = []
+
+    def model_is_here(_name: str = "") -> None:
+        """A model loaded, the first run's own or one the person chose by hand: the waiting messages go to it."""
+        if first_questions and not first_questions[0].done():
+            return
+        if lifecycle.closing or not message_queue.for_first_model():
+            return
+        first_questions[:] = [asyncio.get_running_loop().create_task(send_first_questions())]
+        lifecycle.track(first_questions[0])
+
+    if isinstance(getattr(models, "loaded_listeners", None), list):
+        models.loaded_listeners.append(model_is_here)
+
     @app.post("/api/threads/{thread}/stop")
-    async def stop(thread: str, request: Request) -> dict[str, bool]:
+    async def stop(thread: str, request: Request) -> dict[str, Any]:
         authorize(request)
-        return stop_thread(thread)
+        try:
+            data = await body(request)
+        except HTTPException:  # Stop never fails for its body.
+            data = {}
+        if data.get("back") is not True:
+            return stop_thread(thread)
+        return await stop_and_take_back(thread, data.get("files") is True)
+
+    async def stop_and_take_back(thread: str, files: bool) -> dict[str, Any]:
+        """Stop, and the message leaves the chat when its reply had nothing to show yet (take_back.py): {"back": {"event",
+        "text"}}, for the page's message box. ``files``: the page still holds what was attached; without them a message
+        with files stays."""
+        task, begun = jobs.get(thread), started_by.get(thread)
+        shown = bool(manager.live_text(thread) or manager.live_thinking(thread) or manager.live_tool(thread))
+        stopped = stop_thread(thread)
+        if task is None or task.done() or begun is None or shown or store.goal_state(thread):
+            return stopped
+        await asyncio.wait({task}, timeout=take_back.WAIT_SECONDS)
+        if not task.done() or jobs.get(thread, task) is not task or thread in deciding or thread in manager.kept_stop - manager.code_stopped:
+            return stopped
+        try:
+            back = taken_back(thread, begun, files=files)
+        except (StateError, OSError):
+            back = None  # It stays in the chat, stopped.
+        return stopped | ({"back": back} if back is not None else {})
+
+    def taken_back(thread: str, event: int, *, files: bool) -> dict[str, Any] | None:
+        coded = manager.codes_directly(thread)
+        if room_records.involved(store, thread) or characters.voice_of(store, store.thread(thread)["bot_id"]) is not None:
+            return None
+        if thread in manager.dispatched and not coded:
+            return None
+        found = take_back.alone(store, thread, event, NOTHING_CHANGED)
+        if found is None:
+            return None
+        message = found.message
+        if any(message.get(key) for key in take_back.FILES) and not files:
+            return None
+        # OpenCode keeps what it was asked in its own session: a first task's session goes with it, and a later one's
+        # message stays (its session holds everything before it; Edit and resend is there for that).
+        if coded and (coding is None or not found.first or not coding.forget_first(thread)):
+            return None
+        with store.batch():
+            if coded:
+                take_back.forget_start(store, thread, found)
+            held = chat_web.delete_events(store, thread, found.events)
+            if documents is not None and message.get("documents"):
+                documents.release(thread, [item.get("id") for item in message["documents"]])
+        started_by.pop(thread, None)
+        if found.first:
+            emptied.add(thread)
+        remove_images(thread, held["images"])  # The page uploads its pictures again.
+        remeasure(thread)
+        return {"event": event, "text": message["text"], "rewrites": rewrote(thread)}
 
     def stop_thread(thread: str) -> dict[str, bool]:
         store.thread(thread)
         if desktop is not None:
+            desktop.person_hands_back(thread)  # Taken over: Stop ends that with the task.
             desktop.command_jobs.stop_thread_now(thread)  # Its managed PC command jobs too.
+            command_admin.stop(desktop, thread)  # And an administrator command, or Windows' prompt for one.
             desktop.end_task(thread)  # W539: Stop ends an allowed task.
         stops[thread] = stops.get(thread, 0) + 1  # An approved action running now sees it (283).
         # Cancel first: a queue or approval write that fails (a full or locked profile) must
@@ -7326,7 +8714,10 @@ def create_app(
     async def memory(bot: str, request: Request) -> dict[str, bool]:
         authorize(request)
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         text = (await body(request)).get("text")
         if not isinstance(text, str):
             raise HTTPException(400, "Memory must be text")
@@ -7353,10 +8744,19 @@ def create_app(
 
     @app.post("/api/shared-memory")
     async def set_shared_memory(request: Request) -> dict[str, Any]:
-        """The person's edit of the text, the Lens and Assist switch ("quick"), saving without a card
-        ("auto", MEMAUTO) or memory's own switch ("on"): one per call."""
+        """The person's edit of the text, one line more ("add": words marked in a reply), the Lens and Assist switch ("quick"),
+        saving without a card ("auto", MEMAUTO) or memory's own switch ("on"): one per call."""
         authorize(request)
         data = await body(request)
+        if "add" in data:
+            fact = data.get("add")
+            if not isinstance(fact, str) or not 3 <= len(fact.strip()) <= 300:
+                raise refusals.Refused(400, i18n.text("error.memory_length", "Write a memory of 3 to 300 characters."))
+            before = shared_memory.text(store)
+            added = shared_memory.add(store, fact) != before
+            if added:
+                prewarm.bot_changed(None)
+            return shared_view() | {"added": added}
         if "quick" in data:
             shared_memory.set_quick(store, data.get("quick"))
         elif "auto" in data:
@@ -7401,7 +8801,10 @@ def create_app(
         undone too."""
         authorize(request)
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         text = store.restore_memory(bot)
         prewarm.bot_changed(bot)  # Its new chats start differently now (round 06).
         return {"restored": True, "text": text}
@@ -7412,7 +8815,10 @@ def create_app(
         knowledge files. Never its chats, folder, coding, cloud link, agents or automations."""
         authorize(request)
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         wanted = len(await asyncio.to_thread(documents.knowledge, bot)) if documents is not None else 0
         new_id = await asyncio.to_thread(bot_copy.duplicate, store, bot, documents=documents)
         copied = 0
@@ -7506,21 +8912,37 @@ def create_app(
             return {"deleted": True, "cleanup": cleanup}
         return {"deleted": True, "trashed": True, "title": moved["title"], "cleanup": cleanup}
 
-    async def close_thread_browser(thread: str) -> None:
+    async def close_thread_browser(*threads: str) -> None:
+        """The browser sessions of chats about to go are closed first. 1.1.77: that never keeps a chat from being
+        deleted, and never starts the web service. A session the service no longer holds is only forgotten; the others
+        are asked to close for BROWSER_CLOSE_WAIT seconds in all, and one that doesn't ends by itself (it is idle)."""
         with store.db() as db:
             handles = [
-                row[0]
+                (thread, str(row[0]))
+                for thread in threads
                 for row in db.execute(
                     "SELECT handle FROM specialist_handles WHERE thread_id=? AND kind='browser_session'",
                     (thread,),
                 )
             ]
-        for handle in handles:
-            if "browser_close" not in router.tools:
-                raise StateError("Browser cleanup is unavailable; saved records were kept")
-            result = await router.tools["browser_close"].handler(thread, {"session": handle})
-            if result.get("status") != "closed":
-                raise StateError("A browser session could not be closed; saved records were kept")
+        if not handles:
+            return
+        if engine_idle.web_gone():
+            with contextlib.suppress(StateError):  # Storage is full: deleting is what makes room (their chat's records go).
+                store.drop_handles("browser_session", [handle for _, handle in handles])
+            return
+        close = router.tools.get("browser_close")
+        if close is None:
+            return
+        try:
+            # bounded_wait: a start of the engine already under way goes on when this stops waiting for it.
+            with engine_idle.bounded_wait():
+                async with asyncio.timeout(BROWSER_CLOSE_WAIT):
+                    for thread, handle in handles:
+                        with contextlib.suppress(Exception):
+                            await close.handler(thread, {"session": handle})
+        except TimeoutError:
+            pass
 
     @app.get("/api/storage")
     async def storage(request: Request, before: int = 2**63 - 1) -> dict[str, Any]:
@@ -7540,7 +8962,10 @@ def create_app(
             | {speaking["id"] for speaking in manager.live_speaker.values()}
             | {bot for _, bot in running}
         )
-        result["images"] = images.usage() if images else None
+        try:
+            result["images"] = images.usage() if images else None
+        except (OSError, StateError):  # Pictures that can't be counted: the page shows the rest without their line.
+            result["images"] = None
         # Document files, counted from their records (STORAGEDOCS); none when the service is off.
         service = retention.document_service()
         result["documents"] = service.storage() if service is not None else None
@@ -7567,7 +8992,13 @@ def create_app(
             or (coding and coding.active_thread)
             or (desktop is not None and desktop.command_jobs.active())
         ):
-            raise HTTPException(409, "Stop running tasks before storage maintenance")
+            raise refusals.Refused(
+                409,
+                i18n.text(
+                    "error.storage_stop_first",
+                    "Foldmate is still working. Let it finish or stop it, then reclaim the unused space.",
+                ),
+            )
         with store.maintenance():
             cleanup = retention.cleanup()
         return {"chat": store.reclaim(), "cleanup": cleanup}
@@ -7648,27 +9079,19 @@ def create_app(
                 "Type the exact bot name and explicitly confirm deletion of its saved coding sessions",
             )
         if bot in deleting_bots:
-            raise HTTPException(409, "This bot is already being removed")
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_going", "This bot is being deleted, so it can't be used any more."),
+            )
         with store.db() as db:
             threads = [
                 row[0] for row in db.execute("SELECT id FROM threads WHERE bot_id=?", (bot,))
             ]
-        if (
-            any(
-                thread in deciding or (thread in jobs and not jobs[thread].done())
-                for thread in threads
+        if bot_at_work(bot, threads):
+            raise refusals.Refused(
+                409,
+                i18n.text("error.bot_delete_stop", "This bot is still working. Stop it, then delete it."),
             )
-            or (coding and coding.active_thread in threads)
-            # Answering in another bot's room right now (Rooms): stop that first, too.
-            or any(speaking["id"] == bot for speaking in manager.live_speaker.values())
-            # Its managed PC command jobs, in any conversation (a room it's a member of too).
-            or (desktop is not None and desktop.command_jobs.active(bot=bot))
-            or (
-                desktop is not None
-                and any(desktop.command_jobs.active(thread=thread) for thread in threads)
-            )
-        ):
-            raise HTTPException(409, "Stop this bot's running tasks before deleting it")
         from bot_shell import trash  # Here: Trash's records of this bot's chats (LOCKS below).
 
         with store.db() as db:
@@ -7676,16 +9099,24 @@ def create_app(
         is_closed = closed if closed is not None else (lambda thread: locks.closed(store, thread))
         shut = [thread for thread in threads + trashed if is_closed(thread)]
         if shut:  # LOCKS: a bot's closed locked chats (own, or in a closed folder) are opened first.
-            raise HTTPException(
+            raise refusals.Refused(
                 409,
-                f"This bot has {len(shut)} locked chat(s). Open them with the lock password first, then delete the bot.",
+                i18n.text(
+                    "error.bot_delete_locked",
+                    "This bot has locked chats ({count}). Open them with the password for your chats first, then delete the bot.",
+                    count=len(shut),
+                ),
             )
         deleting_bots.add(bot)
         try:
             if domains:
-                if domains.busy.locked():
-                    raise StateError("Finish connection work before deleting a bot")
-                domains.delete_bot(bot)
+                if domains.working():
+                    raise i18n.error(
+                        StateError,
+                        "error.bot_delete_connection",
+                        "A connection is still working. Let it finish, then delete the bot.",
+                    )
+                domains.require_ready()
             if coding is not None:
                 with store.db() as db:
                     projects = [
@@ -7694,15 +9125,25 @@ def create_app(
                     ]
                 for project in projects:
                     await coding.release(project)  # No kept-warm worker outlives its bot.
-            for thread in threads:
-                await close_thread_browser(thread)
+            await close_thread_browser(*threads)
             # A deleted project's Run page ends with it (project_run_web.py).
             from bot_shell import project_run_web
 
             await project_run_web.forget(getattr(app.state, "browser_native", None), bot)
+            if domains:  # 1.1.77: last before its records, so a delete that failed above leaves its connections as they were.
+                if domains.busy.locked():
+                    raise i18n.error(
+                        StateError,
+                        "error.bot_delete_connection",
+                        "A connection is still working. Let it finish, then delete the bot.",
+                    )
+                domains.delete_bot(bot)
             with store.maintenance() if isinstance(store, EncryptedStore) else nullcontext():
                 intent = retention.delete_bot_records(bot)
                 cleanup = retention.cleanup()
+            if remote is not None:
+                with contextlib.suppress(OSError, StateError):  # The bot is gone either way.
+                    remote.remove_bot(bot)
             for thread in threads:
                 runtime_notices.pop(thread, None)
             if threads:  # Its conversations' notifications leave Windows' history.
@@ -7719,20 +9160,23 @@ def create_app(
 
     async def browser_review(thread: str, approval: str) -> dict[str, Any]:
         store.require_handle(thread, "browser_approval", approval)
-        await engine_idle.wake()  # W624: the Browser review is a use of Foldmate's engine.
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=10) as client:
-            response = await client.post(
-                "http://127.0.0.1:8088/admin/browser/review",
-                json={"approval_id": approval},
-                headers={"Origin": "http://127.0.0.1:8088"},
-            )
-            if response.status_code != 200:
-                # 404 is the service saying "expired or already decided": nothing waits on it
-                # now. Any other failure (a restart, an error) keeps it for another try.
-                if response.status_code == 404:
-                    forget_browser_approval(thread, approval)
-                raise StateError("Browser approval expired or is unavailable")
-            return dict(response.json())
+        await engine_idle.wake(browser=True)  # W624: the Browser review is a use of Foldmate's engine.
+        try:
+            async with httpx.AsyncClient(verify=loopback_http.tls(), trust_env=False, follow_redirects=False, timeout=10) as client:
+                response = await client.post(
+                    "http://127.0.0.1:8088/admin/browser/review",
+                    json={"approval_id": approval},
+                    headers={"Origin": "http://127.0.0.1:8088"},
+                )
+        except httpx.HTTPError as exc:  # 1.1.77: no answer: the step waits for another try, and the card says so.
+            raise i18n.error_text(BrowserSilent, BROWSER_SILENT) from exc
+        if response.status_code != 200:
+            # 404 is the service saying "expired or already decided": nothing waits on it
+            # now. Any other failure (a restart, an error) keeps it for another try.
+            if response.status_code == 404:
+                forget_browser_approval(thread, approval)
+            raise i18n.error(StateError, "error.approval_gone", "This approval has expired or was already answered.")
+        return dict(response.json())
 
     def forget_browser_approval(thread: str, approval: str) -> None:
         """A browser approval the service has decided (single-use) or let expire. Kept, it
@@ -7785,11 +9229,36 @@ def create_app(
         with speakers.speaking(thread, opener(thread, approval)):
             await browser_decide(thread, approval, data)
 
+    def browser_denied(thread: str) -> None:
+        browser_said = i18n.text(
+            "notice.browser_denied", "Browser action denied. No action was executed."
+        )
+        store.append(
+            thread,
+            "notice",
+            {
+                "text": browser_said.text,
+                "key": browser_said.key,
+                "vars": dict(browser_said.vars),
+            },
+        )
+
     async def browser_decide(thread: str, approval: str, data: dict[str, Any]) -> None:
         """The decision itself; browser_decision runs it as the bot whose browser asked."""
         if data["approve"]:
             lockdown.refuse("browser")  # Local-only lockdown: denying still works.
-        reviewed = await browser_review(thread, approval)
+        try:
+            if not data["approve"] and engine_idle.web_gone():
+                store.require_handle(thread, "browser_approval", approval)
+                raise i18n.error_text(BrowserSilent, BROWSER_SILENT)  # Never started only to be told no.
+            reviewed = await browser_review(thread, approval)
+        except BrowserSilent:
+            if data["approve"]:
+                raise
+            # 1.1.77: a step nobody approved never runs, so the denial counts without the private browser's answer.
+            forget_browser_approval(thread, approval)
+            browser_denied(thread)
+            return
         if data["approve"] and reviewed["intent"].get("action") == "capture_screenshot":
             raise StateError("Use the explicit screenshot capture-and-save confirmation")
         private_form = reviewed["intent"].get("action") == "submit_form" and data["approve"]
@@ -7809,7 +9278,7 @@ def create_app(
         if private_form:
             form_said = i18n.text(
                 "notice.form_submission_requested",
-                "A human-approved native form submission was requested. Its outcome is not yet confirmed; inspect the resulting page before retrying. Private entries are not saved in this conversation.",
+                "You approved sending the form. It isn't clear yet whether it went through; check the page before you send it again. What you entered isn't saved in this conversation.",
             )
             store.append(
                 thread,
@@ -7817,7 +9286,7 @@ def create_app(
                 {"text": form_said.text, "key": form_said.key, "vars": dict(form_said.vars)},
             )
         async with httpx.AsyncClient(
-            trust_env=False, follow_redirects=False, timeout=40 if private_form or wallet_fill else 10
+            verify=loopback_http.tls(), trust_env=False, follow_redirects=False, timeout=55 if private_form or wallet_fill else 10  # The browser's own step limit is 40.
         ) as client:
             if wallet_fill:
                 try:
@@ -7830,7 +9299,11 @@ def create_app(
                     secret = None  # Best-effort release, not a memory-erasure guarantee.
                 if response.status_code != 200:
                     wallet_browser.audit(wallet, handle, field, host, "refused:page")
-                    raise StateError("The Wallet fill was not accepted; nothing was retried")
+                    raise i18n.error(
+                        StateError,
+                        "error.wallet_fill_refused",
+                        "The page didn't take what the Wallet filled in, and nothing was sent again. Check the page, then try once more.",
+                    )
             elif private_form:
                 response = await client.post(
                     "http://127.0.0.1:8088/admin/browser/submit-form",
@@ -7852,18 +9325,24 @@ def create_app(
                     headers={"Origin": "http://127.0.0.1:8088"},
                 )
             if not wallet_fill and response.status_code != (200 if private_form else 303):
-                raise StateError("Browser decision was not accepted; no automatic retry")
+                raise StateError("The private browser didn't accept your answer. Answer again.")
         try:
             if data["approve"]:
                 if wallet_fill:
                     if len(response.content) > 20000 or not isinstance(response.json(), dict):
-                        raise StateError("The Wallet fill's page could not be read; nothing was retried")
+                        raise i18n.error(
+                            StateError,
+                            "error.form_unsure",
+                            "The form was filled in, but Foldmate couldn't read what the page answered. Look at the page before you try again.",
+                        )
                     wallet_browser.audit(wallet, handle, field, host, "filled")
                     result = response.json()  # The browser's masked page: the value is never in it.
                 elif private_form:
                     if len(response.content) > 20000 or not isinstance(response.json(), dict):
-                        raise StateError(
-                            "Private form response could not be verified; no automatic retry"
+                        raise i18n.error(
+                            StateError,
+                            "error.form_unsure",
+                            "The form was filled in, but Foldmate couldn't read what the page answered. Look at the page before you try again.",
                         )
                     # Persist only the browser's masked result, never the human values.
                     result = response.json()
@@ -7881,18 +9360,7 @@ def create_app(
                     },
                 )
             else:
-                browser_said = i18n.text(
-                    "notice.browser_denied", "Browser action denied. No action was executed."
-                )
-                store.append(
-                    thread,
-                    "notice",
-                    {
-                        "text": browser_said.text,
-                        "key": browser_said.key,
-                        "vars": dict(browser_said.vars),
-                    },
-                )
+                browser_denied(thread)
         finally:
             forget_browser_approval(thread, approval)  # Decided: the service consumed it.
             try:  # Even after a failed continue; briefly, as it holds this decision.
@@ -7905,7 +9373,7 @@ def create_app(
         """WALLETBROWSER: a Wallet fill the Wallet can't make is denied in the browser (nothing filled), and the
         model reads why in the step's result, as it would a refused action."""
         try:
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=10) as client:
+            async with httpx.AsyncClient(verify=loopback_http.tls(), trust_env=False, follow_redirects=False, timeout=10) as client:
                 await client.post(
                     "http://127.0.0.1:8088/admin/browser/decide",
                     data={"approval_id": approval, "csrf": csrf, "decision": "deny"},
@@ -7921,15 +9389,16 @@ def create_app(
             {"tool": "browser_wallet_fill", "response": {"status": "refused", "message": reason}},
         )
 
-    def turn_browser_approvals(thread: str) -> set[str]:
+    def turn_browser_approvals(thread: str, since: float = 0.0) -> set[str]:
         """Browser approvals raised in the current turn: by tool results after the newest user
-        message. A card an earlier turn left (a phone turn's, say) is the person's to answer."""
+        message. A card an earlier turn left (a phone turn's, say) is the person's to answer.
+        ``since``: only results saved after that time."""
         with store.db() as db:
             rows = db.execute(
-                "SELECT body FROM events WHERE thread_id=? AND kind='specialist' AND id > "
+                "SELECT body FROM events WHERE thread_id=? AND kind='specialist' AND created > ? AND id > "
                 "COALESCE((SELECT MAX(id) FROM events WHERE thread_id=? AND kind='user'), 0) "
                 "ORDER BY id DESC LIMIT 200",
-                (thread, thread),
+                (thread, since, thread),
             ).fetchall()
         raised: set[str] = set()
         for row in rows:
@@ -7942,6 +9411,19 @@ def create_app(
             if isinstance(inner, dict) and isinstance(inner.get("approval_id"), str):
                 raised.add(inner["approval_id"])
         return raised
+
+    def browser_waits(thread: str) -> bool:
+        """Whether a browser step of the current turn can still be answered (1.1.77): the browser service forgets
+        one after BROWSER_APPROVAL_SECONDS, but its handle stays here until something asks for it."""
+        with store.db() as db:
+            handles = {
+                row[0]
+                for row in db.execute(
+                    "SELECT handle FROM specialist_handles WHERE kind='browser_approval' AND thread_id=?",
+                    (thread,),
+                )
+            }
+        return bool(handles and handles & turn_browser_approvals(thread, time.time() - BROWSER_APPROVAL_SECONDS))
 
     async def auto_browser(thread: str) -> bool:
         """Full access: approve the latest pending browser step this turn raised (never
@@ -7967,8 +9449,8 @@ def create_app(
             # Decided as the bot whose browser asked (Inspector's re-review of Rooms P1): in a
             # room, a member kept on Ask is never approved by the room's Full access.
             with speakers.speaking(thread, opener(thread, approval)):
-                action = reviewed["intent"].get("action")
-                label = approval_modes.allows_browser(store, thread, action)
+                action, money = reviewed["intent"].get("action"), reviewed["intent"].get("money") is True
+                label = approval_modes.allows_browser(store, thread, action, money)
                 if not label:
                     return False
                 store.append(
@@ -8105,7 +9587,8 @@ def create_app(
     async def left_out_change(thread: str, request: Request) -> dict[str, Any]:
         authorize(request)
         ready_to_redo(thread)  # Idle, nothing queued, no approval waiting: as Delete.
-        context_trim.change(store, thread, await body(request))
+        window = manager.context_manager.limits.get(thread, {}).get("capacity", 0)
+        context_trim.change(store, thread, await body(request), window)
         manager.context_manager.kept_turns.pop(thread, None)  # A kept turn read the context before this change.
         manager.context_manager.turn_starts.pop(thread, None)
         return context_trim.view(store, thread) | {"context": remeasure(thread)}
@@ -8128,14 +9611,13 @@ def create_app(
         rewrote=rewrote,  # GONEHERE: other views draw the chat again after Regenerate, Edit or Edit reply.
     )
     blender_web.install(app, store, authorize=authorize, body=body)  # 1.1.60: Blender's pairing routes.
-    domain_web.install(
+    decide_domain = domain_web.install(
         app,
         store,
         domains,
         router,
         authorize=authorize,
         body=body,
-        require_idle=require_idle,
         check_capacity=check_capacity,
         deciding=deciding,
         start=start,
@@ -8174,7 +9656,13 @@ def create_app(
         """A room's members change only between rounds."""
         store.thread(thread)
         if thread in deciding or (thread in jobs and not jobs[thread].done()):
-            raise HTTPException(409, "Wait for this conversation's reply to finish")
+            raise refusals.Refused(
+                409,
+                i18n.text(
+                    "error.room_wait_reply",
+                    "Wait for the reply to finish, then change who is in this conversation.",
+                ),
+            )
 
     # Rooms' members and bulletin (Foldmate Pro, PC only), when Pro's source is present.
     pro_rooms.install(app, store, authorize=authorize, body=body, idle=room_idle)
@@ -8190,6 +9678,8 @@ def create_app(
         body=body,
         grants=domains.always_allowed if domains is not None else None,  # The Rules view's.
     )
+    if desktop is not None:
+        command_view_web.install(app, store, desktop.command_views, authorize=authorize)  # PSVIEW.
     screenshot_web.install(
         app,
         store,
@@ -8220,10 +9710,33 @@ def create_app(
         authorize=authorize,
         body=body,
     )
+    from bot_shell import taskbar
+
+    app.state.browser_native.taskbar = taskbar.of(app, library)  # 1.1.77: the window's taskbar button.
     # 1.1.74: Run (project_run_web.py): a project's HTML page in the window's pane, from its own loopback server.
     from bot_shell import project_run_web
 
     project_run_web.install(app, store, authorize=authorize, body=body, native=app.state.browser_native)
+
+    # GITVIEW (1.1.77): the Code tab's Git view (code_git_web.py), and the commit message this PC's model suggests in it.
+    from bot_shell import code_git_web
+
+    async def commit_words(messages: list[dict[str, str]]) -> str:
+        """The model loaded on this PC, thinking off, in the one inference queue; never a cloud model, nothing kept."""
+        from bot_shell.assist import QuietView
+
+        if await assist_model_ready() is not None:
+            raise i18n.error(StateError, "git.no_model", "Load a model on this PC to get a suggestion.")
+        if not router.inference.free():
+            raise i18n.error(StateError, "git.model_busy", "The model is busy with another reply. Try again when it ends.")
+        view = QuietView(manager.model, code_git_web.MESSAGE_TOKENS)
+        reply = await router.inference.run(lambda: view.complete(messages, []))
+        return str((reply.get("content") if isinstance(reply, dict) else None) or "")
+
+    code_git_web.install(
+        app, store, authorize=authorize, body=body, write=commit_words,
+        working=lambda: getattr(coding, "active_thread", None) if coding is not None else None,
+    )  # fmt: skip
     # Documents the person attaches (Word, PDF, large text); see bot_shell/documents.py.
     from bot_shell import documents_web
 
@@ -8237,6 +9750,32 @@ def create_app(
     )
     if documents is not None and embedding_service is not None:
         documents.warm = embedding_service.warm  # Passages embedded in the background (262b).
+
+    def unsent_document(identifier: str) -> Any:
+        record = documents.meta(identifier) if documents is not None else None
+        return record if record and record.get("thread") is None and record.get("bot") is None else None
+
+    # 1.1.77: this window's unsent drafts, over a restart and Quit (kept_drafts.py). In memory until Foldmate ends.
+    drafts = app.state.kept_drafts = kept_drafts.KeptDrafts(store, unsent_document, functools.partial(notebooks.save_last, store), functools.partial(notebooks.whole, store))
+
+    @app.post("/api/drafts")
+    async def drafts_put(request: Request) -> dict[str, Any]:
+        if not parting(request):
+            authorize(request)
+        data = await body(request)
+        if data.get("gone") is not True or "drafts" in data:
+            drafts.put(data.get("page"), data.get("drafts"))
+        if "pages" in data:  # What stands in its notebook pages: into their files.
+            await asyncio.to_thread(drafts.leave, data.get("page"), data["pages"])
+        if data.get("gone") is True:
+            drafts.gone(data.get("page"))
+        return {"ok": True}
+
+    @app.post("/api/drafts/take")
+    async def drafts_take(request: Request) -> dict[str, Any]:
+        authorize(request)
+        return {"drafts": drafts.take((await body(request)).get("page"))}
+
     # RUNCODE (1.1.59): Python in a sealed sandbox (code_run.py): it reads this conversation's attached documents,
     # shows the pictures a run made, and holds its other files in memory to be saved from the chat. The installed
     # host's (run.py), as Data analysis is; a fixture's only when it asks.
@@ -8245,9 +9784,9 @@ def create_app(
     )
     if questions:  # ASKCARD (1.1.59): a question with choices in Chat (ask_person.py), the installed host's too.
         manager.router.register_ask(ask_person.tools(store))
-    # Private dictation: whisper.cpp on this PC's CPU, desktop only (never the phone gateway),
+    # Private dictation: whisper.cpp or transcribe.cpp on this PC's CPU, desktop only (never the phone gateway),
     # downloaded on the person's click like models; see bot_shell/dictation.py.
-    from bot_shell import dictation_web
+    from bot_shell import dictation_tidy, dictation_web
 
     if PLATFORM != "darwin":  # Windows' whisper.cpp build and audio decoding (batch 295).
         dictation_web.install(
@@ -8260,29 +9799,54 @@ def create_app(
             authorize=authorize,
         )
         lifecycle.stop_audio = app.state.dictation.close
+        if developer is not None:
+            developer.dictation = app.state.dictation  # /v1/audio/transcriptions (audio_api.py).
+
+        async def tidy_dictation(messages: list[dict[str, str]], tokens: int) -> dict[str, Any]:
+            """1.1.77 (dictation_tidy.py): what was dictated, tidied up by the model loaded on this PC, thinking off, in the
+            one inference queue. Never a cloud model, and nothing is saved or logged."""
+            from bot_shell.assist import QuietView
+
+            view = QuietView(manager.model, tokens)
+            return await router.inference.run(lambda: view.complete(messages, []))
+
+        app.state.dictation.tidy = dictation_tidy.Tidy(lambda: assist_model_ready(), tidy_dictation)
     # Natural voice (2026-10-26): Kokoro-82M read-aloud on this PC's CPU, downloaded on the
     # person's click through the same Tor-or-direct switch as models; see bot_shell/voice_natural.py.
     from bot_shell import voice_library, voice_library_web, voice_natural, voice_natural_web
-    from bot_shell import voice_reverb, voice_reverb_web
+    from app.model_hub import tts_models
+    from bot_shell import imagine_cloud, voice_cloud, voice_phonon, voice_reverb, voice_reverb_web, voice_tongues
+    from bot_shell import speech_engine, tts_catalog
+
+    def card_taken() -> bool:
+        """1.1.77: a chat model is loading, or something is being made on the graphics card (imagine.Imagine.on_card)."""
+        maker = getattr(app.state, "imagine", None)
+        return (models is not None and models.loading()) or (maker is not None and maker.on_card())
 
     speech_server = None
     if PLATFORM != "darwin":
-        # 1.1.36: the expressive voice (Chatterbox Turbo) runs on a second, speech-only llama-server (b12360) that
-        # starts on first use and gives the GPU back before a chat model loads; Kokoro stays the default.
+        # 1.1.36: the expressive voice (Chatterbox Turbo) runs on a second, speech-only llama-server that starts on first
+        # use and gives the GPU back before a chat model loads; Kokoro stays the default.
         from bot_shell import tts_server
 
-        speech_server = tts_server.TtsServer(lambda: local_runtime.WORK)
+        speech_server = tts_server.TtsServer(lambda: local_runtime.WORK, card_busy=card_taken)
         tts_server.install(speech_server)
+    # 1.1.77: voices of a provider, with the person's own key (Imagine's vault keeps it): off until they set one up.
+    cloud_voices = voice_cloud.CloudVoices(imagine_cloud.Vault(lambda: imagine_cloud.profile_dir()))
     natural_voice = voice_natural.VoiceNatural(
         lambda: local_runtime.WORK,
         transfer=voice_natural_web.transfer,
         tor=lambda: library.tor if library is not None else True,
-        # 1.1.36: Chatterbox Turbo and Qwen3-TTS speak through the one speech server; Models > Voices chooses.
+        # 1.1.36: Chatterbox Turbo and Qwen3-TTS speak through the one speech server; Models > Voices chooses. 1.1.77:
+        # Foldmate's own voices, each in a speech process of its own.
         speech_engines=(
             {model: voice_natural.LlamaTtsEngine(speech_server, model) for model in tts_server.MODELS}
+            | {voice_phonon.ENGINE: voice_phonon.PhononEngine(lambda: local_runtime.WORK)}
+            | {voice_tongues.ENGINE: voice_tongues.TonguesEngine(lambda: local_runtime.WORK)}
             if speech_server is not None
-            else None
-        ),
+            else {}
+        )
+        | voice_cloud.engines(cloud_voices),
     )
     # C3 Voices (the owner: every speech engine in one place, Models > Voices): download, remove and Use for. 1.1.36:
     # the llama.cpp voices speak through the speech server, whose pinned zip comes with the first one installed.
@@ -8292,20 +9856,24 @@ def create_app(
         transfer=voice_natural_web.transfer,
         tor=lambda: library.tor if library is not None else True,
         server_ready=speech_server.available if speech_server is not None else None,
-        engine_ready=(lambda: tts_server.engine_exe(local_runtime.WORK) is not None) if speech_server else None,
-        engine_install=(lambda archive: tts_server.install_engine(local_runtime.WORK, archive)) if speech_server else None,
+        engine_ready=(lambda engine: tts_server.engine_exe(local_runtime.WORK, engine) is not None) if speech_server else None,
+        engine_install=speech_server.install_engine if speech_server else None,
         server_stop=speech_server.stop if speech_server is not None else None,
+        server_short=speech_server.short if speech_server is not None else None,
+        cloud=cloud_voices,
     )
+
+    app.state.voice_engines = voice_engines
 
     def companion_voice(bot: str) -> str | None:
         locks.refuse_closed_companion(store, bot)  # C3: a closed locked companion's voice is not used.
         # Its voice, or its blend (1.2); C3: its Supertonic voice while those are installed, else its Kokoro voice;
         # C3 Voices: Models > Voices' Use for companions for one that speaks a Kokoro voice.
-        return voice_engines.companion_voice(characters.spoken_voice(store, bot, natural_voice.supertonic_ready()))
+        return voice_engines.companion_voice(voice_engines.own_voice(store, bot))
 
     def companion_tags(bot: str) -> bool:
         """1.1.36: the companion's chosen voice engine speaks cue tags, so its chat's note may offer them."""
-        return voice_engines.companion_tags(characters.spoken_voice(store, bot, natural_voice.supertonic_ready()))
+        return voice_engines.companion_tags(voice_engines.own_voice(store, bot))
 
     companion_rp.tags_ok = companion_tags
 
@@ -8316,8 +9884,27 @@ def create_app(
             authorize=authorize,
             character_voice=companion_voice,
             page_voice=voice_engines.page_voice,  # 1.1.55: Reverb-TTS speaks in the window (voice_reverb.py).
+            card_busy=card_taken,
         )
         voice_library_web.install(app, voice_engines, authorize=authorize)
+        # 1.1.77 (the owner, 2026-12-23): Foldmate's own voices come with it and by themselves, instead of Windows' voices.
+        from bot_shell import terms as voice_terms
+        from bot_shell import voice_default
+
+        natural_voice.own = own_voices = voice_default.OwnVoices(
+            voice_engines,
+            language=tray_language,  # The one chosen in App settings, else Windows' own: nobody has to choose it first.
+            allowed=lambda: voice_terms.recorded(store) is not None,
+            working=lambda: manager.router.inference.busy() or bool(models is not None and models.busy),
+        )
+        app.state.own_voices = own_voices  # Started with the installed host alone (voices_arrive); tests never fetch one.
+        # 1.1.77: Imagine's Your voices (each saved with the person's confirmation) are voices of Chatterbox and Qwen3-TTS.
+        from bot_shell import voice_clips
+
+        own_recordings = voice_clips.VoiceClips(lambda: getattr(app.state, "imagine", None))
+        tts_catalog.own_clips = own_recordings.listed
+        natural_voice.clip = own_recordings.clip
+        tts_catalog.cloud_voices = cloud_voices.voices
         # 1.1.55: Reverb-TTS's files and the person's own cloned voices, for the window that speaks with them.
         reverb_voices = voice_reverb.ReverbVoices(lambda: local_runtime.WORK)
         voice_reverb.custom_voices = reverb_voices.listed
@@ -8332,10 +9919,18 @@ def create_app(
         draft is (skill_draft_reply): refused, never queued or loaded, while the model is busy or
         none is loaded; never a cloud model (draft_reply); nothing is logged."""
         if models is not None and models.busy:
-            raise StateError("Wait for the model operation to finish, then try again")
+            raise i18n.error(
+                StateError,
+                "error.model_busy_retry",
+                "A model is being loaded or unloaded. Wait until that is done, then try again.",
+            )
         listening = getattr(models, "listening", None)
         if callable(listening) and listening() is False:
-            raise StateError("Load a chat model first")
+            raise i18n.error(
+                StateError,
+                "error.chat_model_first",
+                "This needs a chat model. Load one first, then try again.",
+            )
         inference = manager.router.inference
         gate = getattr(inference, "gate", None)
         busy = "The model is busy with another reply. Wait for it to finish, then try again"
@@ -8383,21 +9978,62 @@ def create_app(
             tools=pipeline_tools.PipelineTools(domains) if domains is not None else None,
         )
 
-        # 1.1.55: Reverb-TTS installed in Imagine serves the window's speech too: one download for both places.
-        def reverb_in_imagine(key: str) -> Path | None:
-            role = {"rv-model": "model", "rv-codec": "codec", "rv-tokenizer": "tokenizer"}.get(key)
-            service = app.state.imagine
-            if role is None or "reverb-tts" not in imagine.MODELS or not service.installed_keys("reverb-tts"):
-                return None
-            return service.model_files("reverb-tts").get(role)
+        # 1.1.55: a voice's files installed in Imagine (Reverb-TTS, Drama 3) serve Models > Voices too: one download for
+        # both places. Both tables pin them, so they are found by their SHA-256.
+        imagine_pins = {item.get("sha256"): key for key, item in imagine.pins.FILES.items()}
+        voice_pins = {key: imagine_pins[item["sha256"]] for key, item in tts_models.FILES.items() if item["sha256"] in imagine_pins}
+        voice_reverb.also_shared = {tts_models.FILES[key]["sha256"] for key in voice_pins}
 
-        voice_reverb.locators[:] = [reverb_in_imagine]
+        def voice_in_imagine(key: str) -> Path | None:
+            pin, service = voice_pins.get(key), app.state.imagine
+            for model, entry in imagine.MODELS.items() if pin else ():
+                role = next((role for role, name in entry["files"].items() if name == pin), None)
+                if role is not None and service.installed_keys(model):
+                    return service.model_files(model).get(role)
+            return None
 
-        # B1155-15: and the other way: Models > Voices' checked Reverb files serve Imagine's install (same pins).
-        def reverb_in_voices(key: str) -> Path | None:
+        voice_reverb.locators[:] = [voice_in_imagine]
+
+        # B1155-15: and the other way: Models > Voices' checked files serve Imagine's install (same pins).
+        def imagine_in_voices(key: str) -> Path | None:
             return voice_reverb.library_copy(voice_engines, imagine.pins.FILES.get(key, {}).get("sha256"))
 
-        app.state.imagine.shared_copies[:] = [reverb_in_voices]
+        voice_engines.engine_kept = lambda: any(
+            app.state.imagine.installed_keys(model) for model in imagine_speech_server.MODELS if model in imagine.MODELS
+        )
+        # 1.1.77 (work_notice.py): a notification when something long is ready: what Imagine made, or a downloaded model.
+        notices = work_notice.Notices(
+            work_toast,
+            more={work_notice.IMAGINE: lambda: imagine_queue.goes_on(app.state.imagine),
+                  work_notice.MODEL: lambda: app.state.imagine.installing()
+                  or (library is not None and any(not task.done() for task in library.tasks.values()))},
+            in_front=tray.app_window_in_front,  # Windows says it: the page has no focus while the browser inside it is used.
+        )
+        app.state.work_notices = notices
+
+        def imagine_ended(job: dict[str, Any], request: dict[str, Any]) -> None:
+            # A chat's own picture is told by its reply; its line in the chat shows it.
+            asked_in, one = imagine_queue.asked_in(app.state.imagine, job["id"]), work_notice.of_job(job, request)
+            if one is not None:
+                one.seconds += imagine_queue.waited(app.state.imagine, job["id"])
+            notices.ended(work_notice.IMAGINE, None if asked_in == "chat" else one)
+
+        def model_came(name: str, seconds: float) -> None:
+            notices.ended(work_notice.MODEL, work_notice.Ended("model", True, seconds, name=name))
+
+        app.state.imagine.on_ended = imagine_ended
+        app.state.imagine.on_made = lambda one: notices.ended(work_notice.IMAGINE, one)
+
+        def imagine_model_came(model: str, seconds: float) -> None:
+            queue = app.state.imagine.imagine_queue
+            if queue is None or not queue.waited_for(model):  # What waited for it is told of instead, once it is made.
+                model_came(str(imagine.MODELS[model]["label"]), seconds)
+
+        app.state.imagine.on_installed = imagine_model_came
+        if library is not None:
+            library.on_installed = model_came
+        imagine_phonon.attach(natural_voice, tray_language)
+        app.state.imagine.shared_copies.insert(0, imagine_in_voices)  # MINGDESIGN (1.1.77): a feature may add its own too.
 
         pause_hold: dict[str, Any] = {"now": None}  # The chat model's current step-aside, while one is held.
 
@@ -8488,6 +10124,8 @@ def create_app(
         app.state.imagine.pause_chat = pause_chat_for_imagine
         if models is not None:
             models.free_card = app.state.imagine.free_card  # CARDFREE (1.1.76): warm Imagine helpers go before a load.
+        if speech_server is not None:
+            app.state.imagine.free_speech = speech_server.release_gpu  # 1.1.77: the voice's memory before the chat model's.
         app.state.imagine.chat_grows = imagine.strata_chat_running  # LOCAL3DROOM (1.1.71): Strata steps aside for TRELLIS.2.
 
         # 1.1.64 (AUT-7, a notes step): a pipeline's Notebook page node reads one page of a notebook set up in Notes, by
@@ -8509,6 +10147,7 @@ def create_app(
         # Imagine for outside agents (W657): the MCP listener for Claude Desktop, Cursor and OpenCode,
         # off until the person turns it on in the Connect an agent card (imagine_mcp.py).
         app.state.imagine_mcp = imagine_mcp.Listener(store, app.state.imagine)
+        app.state.imagine_mcp.ping = agent_ping
         # Chunk three: a subject cut-out uses the image editor's own matte manager (imagine_matte keeps it on
         # app.state; read at each call, as the Pipelines do).
         app.state.imagine_mcp.matte = lambda: getattr(app.state, "imagine_matte", None)
@@ -8563,7 +10202,7 @@ def create_app(
         def quick_chat_busy() -> bool:
             """Foldmate is working, so the tray's Eject (Imagine's unload) would refuse now."""
             try:
-                require_idle()
+                require_idle(model=True)
             except StateError:
                 return True
             return False
@@ -8598,6 +10237,8 @@ def create_app(
                 return False
 
         app.state.imagine_quick.chat_thread = quick_chat_thread
+        # What a temporary chat makes is kept in Library > Private, never the gallery (imagine_private.py).
+        app.state.imagine_quick.private_thread = lambda thread: temporary_chats.temporary(store, thread)
         imagine_quick.install(
             app,
             app.state.imagine_quick,
@@ -8625,6 +10266,7 @@ def create_app(
         code_checkers.install(app, checkers, store, authorize=authorize, body=body)
     # Mermaid diagrams in replies: one pinned download on the person's click, through the same
     # Tor-or-direct switch as model downloads (Models), drawn in a sealed frame (diagrams.py).
+    scan_world_web.install(app)
     diagrams.install(
         app,
         diagrams.Diagrams(tor=(lambda: library.tor) if library is not None else (lambda: True)),
@@ -8675,9 +10317,14 @@ def create_app(
         shared = cloud.optins(thread) if cloud is not None and thread else None
         return shared is None or "attachments" in shared
 
-    def automation_model_ready(thread: str) -> bool:
-        """A startup run waits until a model is loaded, unless its conversation is a cloud one."""
-        if cloud is not None and thread and cloud.optins(thread) is not None:
+    def automation_model_ready(thread: str, bot: str | None = None) -> bool:
+        """A run waits until a model is loaded, unless its conversation is a cloud one or, for a Code project's (W703:
+        a new conversation each run, so ``bot``), the project uses OpenCode Zen: as send_message judges it (local_turn)."""
+        if bot is not None:
+            project = code_cloud.bot_project(store, bot)
+            if project is not None and zen_models.setting(store, project) is not None:
+                return True
+        elif cloud is not None and thread and cloud.optins(thread) is not None:
             return True
         listening = getattr(models, "listening", None)
         return not callable(listening) or listening() is not False
@@ -8694,7 +10341,7 @@ def create_app(
         text = json.loads(row[1]).get("text")
         return text if isinstance(text, str) else None
 
-    def automation_detail(thread: str) -> str | None:
+    def automation_detail(thread: str) -> str | i18n.Text | None:
         if thread in runtime_notices:
             return runtime_notices[thread]
         with store.db() as db:
@@ -8704,7 +10351,11 @@ def create_app(
             ).fetchone()
         if row is None or row[0] != "notice":
             return None
-        return str(json.loads(row[1]).get("text") or "")[:300] or None
+        body = json.loads(row[1])
+        text, key, values = str(body.get("text") or "")[:300], body.get("key"), body.get("vars")
+        if text and isinstance(key, str):
+            return i18n.Text(key, text, values if isinstance(values, dict) else {})
+        return text or None
 
     def automation_asks(thread: str) -> list[dict[str, Any]]:
         """1.1.64 (AUT-3): what a waiting automation run asks, for its row in Automations: each card
@@ -8727,7 +10378,8 @@ def create_app(
             with suppress(Exception):
                 card = desktop.review(thread, call) if desktop else {}
                 if isinstance(card.get("summary"), str):
-                    ask |= {"title": card["summary"][:300], "title_key": card.get("summary_key"), "title_vars": card.get("summary_vars") or {}}
+                    values = {name: str(value)[:300] for name, value in (card.get("summary_vars") or {}).items()}
+                    ask |= {"title": card["summary"][:300], "title_key": card.get("summary_key"), "title_vars": values}
                 if card.get("kind") == "mail":
                     ask["kind"] = "mail"
             found.append(ask)
@@ -8740,6 +10392,12 @@ def create_app(
         found += [{"kind": "browser"}] * min(3, int(browsing or 0))
         found += [{"kind": "cloud"}] * min(3, len(ids.get("fusion_approvals") or []))
         return found[:4]
+
+    def automation_ping(kind: str, name: str, thread: str, refused: Callable[[], None]) -> bool:
+        """1.1.77 (auto-1): a reminder came due, or a run ended or waits: its automation's name and conversation, never
+        its content. A phone's list may be what found it ended: the PC's openings count, never that phone's."""
+        with locks.phone_view(None):
+            return host_toast(kind, name, thread, refused)
 
     # Foldmate's own updates (updates.py): only on the installed host, which passes its data
     # folder; fixtures and tests never get update routes or checks.
@@ -8779,10 +10437,15 @@ def create_app(
             reply=automation_reply,
             spoke=lambda: person_spoke["at"],
             asks=automation_asks,
+            queued=lambda thread: bool(message_queue.view(thread)["items"]),
+            announce=automation_ping,
+            sendable=documents.sendable if documents is not None else None,
         ),
         authorize=authorize,
         body=body,
     )
+    if documents is not None:
+        documents.held = automation_runner.waiting_documents
     if recovery_only:
         automation_runner = None  # Recovery mode never sends anything on a schedule.
     # W552: automations by chatting; offered only while this host has its runner (offered above).
@@ -8956,7 +10619,11 @@ def create_app(
             row.owner[0] == thread and row.finished is None
             for row in service.command_jobs.records.values()
         ):
-            raise StateError("A PC command is still running. Undo when it has finished.")
+            raise i18n.error(
+                StateError,
+                "error.command_running_undo",
+                "A PC command is still running. Undo when it has finished.",
+            )
         deciding.add(thread)  # No turn starts in this conversation while files are put back.
         try:
             worker = asyncio.ensure_future(asyncio.to_thread(service.pc_undo.undo, thread, event))
@@ -8974,7 +10641,7 @@ def create_app(
                 raise
         finally:
             deciding.discard(thread)
-        store.append(thread, "notice", {"text": pc_undo.notice_text(result), "pc_undo": event})
+        store.append(thread, "notice", code_undo.notice(event, pc_undo.notice_text(result), result, "pc"))
         return result
 
     # Compact now, What was kept and Undo, from the context ring; see bot_shell/compact_web.py.
@@ -9008,13 +10675,24 @@ def create_app(
         models=models,
         workers=lifecycle.workers,
     )
+    if library is not None:  # What the model browser's rows say: what is here, and what a click downloads.
+        library.strata_need = runtime_service.strata_need
+        if models is not None:
+            library.listing = lambda: models.catalog()["models"]
     # First launch, ready by itself (first_run.py, batch 327): on a fresh profile, the engine if
     # it's missing, the top pick for this PC (or a model already here), then a fitted load.
     # Only the launcher-started host; fixtures and tests never get it unless they ask.
     from bot_shell import first_run as first_run_flow
 
     def first_load() -> None:
-        require_idle(reviewing=True)  # As the Load sheet's own load does.
+        try:
+            require_idle(reviewing=True, model=True)  # As the Load sheet's own load does.
+        except StateError:
+            raise i18n.error(
+                first_run_flow.HostBusy,
+                "hosterr.still_working_model",
+                "Foldmate is still working. Let that finish, then load or eject the model.",
+            ) from None
         manager.context_manager.invalidate_usage()
 
     def first_run_task(task: asyncio.Task[Any]) -> None:
@@ -9032,16 +10710,50 @@ def create_app(
                 track=track_download,
                 track_task=first_run_task,
                 busy=startup.web_setting_up if startup is not None else lambda: False,
+                question=lambda: bool(message_queue.for_first_model()),
+                unsent=message_queue.left_by_a_restart,
+                ready=model_is_here,
             ),
             authorize=authorize,
         )
         if first_run and models is not None and library and not recovery_only
         else None
     )
+    if startup is not None and first_runner is not None:
+        startup.model_first = first_runner.needs_memory  # Chat first: the engine's setup gives way (1.1.77).
     # The click-to-accept terms (terms.py, 1.1.60): their status and text, and the agreement. Always
     # installed, so About & updates can show the text; the first-launch sheet is gated by terms_gate.
     from bot_shell import terms as terms_flow
 
+    strata_arriving = (  # 1.1.77: only the installed host's (run.py); tests and embedded hosts never start it.
+        runtime_web.make_arrival(
+            runtime_service,
+            allowed=lambda: terms_flow.recorded(store) is not None and not lock_view.app_locked(),
+            answering=manager.router.inference.busy,
+            library=library,
+            models=models,
+            track=lifecycle.track,
+        )
+        if strata_arrival and models is not None and library and not recovery_only
+        else None
+    )
+    card_engine_arriving = (  # 1.1.77: an NVIDIA card's CUDA engine, in the same hosts.
+        runtime_web.make_card_engine(
+            runtime_service,
+            allowed=lambda: terms_flow.recorded(store) is not None and not lock_view.app_locked(),
+            answering=manager.router.inference.busy,
+            library=library,
+            models=models,
+            track=lifecycle.track,
+            making=lambda: (imagines := getattr(app.state, "imagine", None)) is not None and imagines.busy(),
+        )
+        if strata_arriving is not None and models is not None and library
+        else None
+    )
+    if card_engine_arriving is not None and getattr(app.state, "imagine", None) is not None:
+        from bot_shell import imagine_card
+
+        card_engine_arriving.others.append(imagine_card.Engines(app.state.imagine, card_engine_arriving.still))  # And the CUDA builds Imagine's engines lack.
     terms_flow.install(app, store, authorize=authorize)
     # Private search (Tor): the chat bar's switch for how searches leave (research_route.py).
     research_route.install(app, store, authorize=authorize, body=body)
@@ -9056,7 +10768,15 @@ def create_app(
         return True
 
     search_prefs.install(app, store, authorize=authorize, body=body, thread_exists=thread_exists)
+    # The person's own search engine and key (OWNKEY, 1.1.77).
+    from bot_shell import own_search
+
+    own_search.install(app, store, authorize=authorize, body=body)
     office_live.install(app, store, authorize=authorize, body=body)
+    # The person's Foldmate account (ACCOUNTS): nothing shown or sent while accounts are closed.
+    from bot_shell import foldmate_account_web
+
+    account_keeper = None if recovery_only else foldmate_account_web.install(app, store, authorize=authorize, body=body)
     # Memory estimate, loading guardrails and opt-in idle unload; bot_shell/model_memory_web.py.
     from bot_shell import model_memory_web
 
@@ -9168,6 +10888,7 @@ def create_app(
                     "track_download": track_download,
                     "models_destination": models_destination,
                     "imagine": getattr(app.state, "imagine", None),  # W692: the app's own.
+                    "dictation": getattr(app.state, "dictation", None),  # 1.1.77 (pc_test_parts.py).
                 },
                 home=Path(local_runtime.WORK).parent,
                 hardware=local_hardware.summary,
@@ -9202,8 +10923,38 @@ def create_app(
         if startup is not None:
             # W624 (engine_idle): this host's work is use of Foldmate's engine, so it isn't stopped
             # for idleness meanwhile (the idle time starts again when the work ends).
-            startup.engine_busy = lambda: not engine_work_idle()
+            startup.engine_busy = startup.at_work = lambda: not engine_work_idle()
     app.state.engine_jobs = engine_jobs
+
+    if not recovery_only:
+
+        def host_works() -> bool:
+            """What keeps this PC awake (keep_awake.works): this host's own work, and a paired phone in use."""
+            now = time.time()
+            return keep_awake.works(
+                turns=list(jobs.values()),
+                coding=coding,
+                inference=router.inference,
+                commands=desktop.command_jobs if desktop is not None else None,
+                models=models,
+                library=library,
+                engine=engine_jobs,
+                updater=getattr(update_checker, "updater", None),
+                startup=startup,
+                installs=[
+                    natural_voice, voice_engines, getattr(app.state, "dictation", None), runtime_service, first_runner,
+                    analysis, checkers, getattr(app.state, "coder_programs", None),
+                ],  # fmt: skip
+                testing=getattr(pc_tester, "task", None),
+                imagine=getattr(app.state, "imagine", None),
+                worlds=getattr(app.state, "scan_worlds", None),
+                phone_used=remote.last_used(now) if remote is not None else None,
+                now=now,
+            )
+
+        app.state.keep_awake = keep_awake.KeepAwake(
+            host_works, lambda: chat_web.ui_preferences(store).get(keep_awake.KEY) is not False
+        )
 
     # Help and Save support report (batch 357, bot_shell/support_report.py): bundled pages from a
     # fixed list, and a scrubbed report the person reads, then saves. Nothing is sent anywhere.
@@ -9462,7 +11213,10 @@ def create_app(
             return "no_web"
         return None
 
-    lens_seen: dict[str, tuple[int, str, str | None]] = {}  # thread → (last event, reply, step)
+    # The notices that end a turn waiting for the person: a no, a step not handed back, Stop in Foldmate's window.
+    lens_ends = ("_denied", "_handed_back", "_withdrawn")
+    # thread → (last event, reply (None: the person said no to the step it waited for), step)
+    lens_seen: dict[str, tuple[int, str | None, str | None]] = {}
     lens_seen_most = 32  # Do threads followed at once (Inspector's note: bounded).
 
     def lens_task_view(thread: str) -> dict[str, Any]:
@@ -9480,6 +11234,8 @@ def create_app(
                     reply = body["text"]
                 elif item["kind"] == "specialist" and isinstance(body.get("tool"), str):
                     step = body["tool"]
+                elif item["kind"] == "notice" and str(body.get("key")).endswith(lens_ends) and (reply or "").startswith(APPROVAL_WAIT):
+                    reply = None
                 after = item["id"]
             if len(page) < 100:
                 break
@@ -9516,22 +11272,36 @@ def create_app(
                         )
                     }
                     | ({"purchase": True} if card.get("purchase") else {})
+                    # Why it asks even in Full access ends the English detail; the detail's key has no words for it.
+                    | ({"detail_key": None, "detail_vars": None} if card.get("asks_because") else {})
                     | desktop.bar_contract(thread, call, card)  # BAR-01 (W768): the bar's contract.
                 )
         elsewhere = bool(
             (coding.pending_for(thread) if coding else [])
             or (domains.pending(thread) if domains else [])
+            # 1.1.77: its card shows only in Foldmate's window. While the turn runs, Full access may still answer it;
+            # one that went on and answered waits for nothing (an approved screenshot keeps its handle).
+            or (not busy and (reply or "").startswith(APPROVAL_WAIT) and browser_waits(thread))
+            or thread in imagine_chat.ASKING  # A cloud picture's card: the turn waits for it while it runs.
         )
+        denied = reply is None
+        if reply is None or (not cards and reply.startswith(APPROVAL_WAIT)):
+            reply = ""  # "The card below shows..." is no answer, and no card is below it here.
         speaking = manager.live_speaker.get(thread)
         if isinstance(speaking, dict) and speaking.get("id") in shut:
             busy = False  # Review 4 (steps): closed during its own room turn: nothing of it shows here.
         live = manager.live_text(thread) if busy else ""
+        waits = None  # 1.1.77: a web call that waits for Tor's connection says how far it is, as in the main window.
+        if busy and not live and research_route.route_for(store, "search_web") == "tor":
+            waits = next((row["tor"] for row in running_web(thread, store.handoff(thread), busy) if "tor" in row), None)
         return {
             "busy": busy,
             "text": live or reply,
             "step": step,
+            "tor": waits,
             "cards": cards,
             "elsewhere": elsewhere,
+            "denied": denied,
             "acting": bool(desktop is not None and thread in desktop.acting()),
         }
 
@@ -9596,7 +11366,7 @@ def create_app(
             _load, path = await asyncio.to_thread(autoload_request)
         except AutoloadUnavailable:
             return {"available": False}
-        return {"available": True, "name": await asyncio.to_thread(model_label, path)}
+        return {"available": True, "name": await asyncio.to_thread(last_label, models, path)}
 
     async def lens_load_last() -> Any:
         if models is None:
@@ -9627,10 +11397,13 @@ def create_app(
             listed.append(
                 {
                     "id": item["id"],
-                    "name": str(item.get("label") or item["name"]).split(" / ")[-1].removesuffix(".gguf")[:120],
+                    "name": (str(item.get("display_name") or "") or str(item.get("label") or item["name"]).split(" / ")[-1].removesuffix(".gguf"))[:120],
                     "params": str(details.get("size_label") or "")[:16],
                     "quant": str(item.get("quantization") or "")[:16],
                     "gb": round(size / 1e9, 1) if isinstance(size, int) else None,
+                    "context": item.get("trained_context") if type(item.get("trained_context")) is int else None,
+                    "repo": str(item.get("repo") or "")[:120],  # Whose logo the row shows (model-logos.js makerOf).
+                    "tools": bool(details.get("tools")),
                     "vision": bool(item.get("vision_projector")),
                     "loaded": item["id"] == loaded,
                     "used": item.get("loaded_at") or 0,
@@ -9645,6 +11418,12 @@ def create_app(
         standard engine, after the big model engine failed to load it."""
         await load_installed(model_id, bar=True, standard=standard)  # False: it was the loaded one already.
         return {"loaded": True}
+
+    def lens_chat_used(thread: str) -> None:
+        """1.1.77: a question in the bar counts as use of its opened locked chat, as the window's requests do."""
+        is_locked, closed, above = lock_view.gate(thread)
+        if is_locked and not closed:
+            lock_view.touch(thread, above)
 
     def lens_bar_save(
         thread: str | None, title: str, turns: list[dict[str, Any]], picture: bytes
@@ -9663,6 +11442,7 @@ def create_app(
                 lens_unmade(thread)
             raise lens_refused(exc) from None
         attached = {"images": [picture_id]} if picture_id else {}
+        lens_chat_used(thread)
         with store.batch():
             for turn in turns:
                 if turn["role"] == "user":
@@ -9681,11 +11461,11 @@ def create_app(
     bar_families = {"web": "browser", "desktop": "desktop", "commands": "shell", "pictures": imagine_chat.FAMILY}  # BARKIT
 
     def bar_approval_reason(thread: str) -> str | None:
-        """Why the bar can't change this conversation's approval mode now, or None: "lockdown", an
-        automation's or a program's conversation (always Ask, as main chat)."""
+        """Why the bar can't change this conversation's approval mode now, or None: "lockdown", a Code
+        project automation's run or a program's conversation (always Ask, as main chat)."""
         if lockdown.active():
             return "lockdown"
-        if approval_modes.automated(store, thread):
+        if approval_modes.code_run(store, thread):
             return "automation"
         if approval_modes.program_conversation(store, thread):
             return "program"
@@ -9717,6 +11497,7 @@ def create_app(
             ],
             "can_change": reason is None,
             "reason": reason,
+            "full_known": chat_web.ui_preferences(store)["full_access_known"] is True,
         }
 
     def bar_set_approval(thread: str, value: Any, confirm: Any) -> dict[str, Any]:
@@ -9754,13 +11535,23 @@ def create_app(
             "pictures": bool(tools) if pictures else None,
         }
 
-    async def lens_speak(piece: dict[str, Any]) -> tuple[bytes, float]:
+    async def lens_speak(piece: dict[str, Any]) -> speech_engine.Spoken:
         """BARREADALOUD: one piece with the voice chosen for Read aloud, as the main chat's /api/voice/natural/speak
         speaks it (a voice that speaks in Foldmate's own window answers here as its fallback does)."""
         service = getattr(app.state, "natural_voice", None)
         if service is None:
             raise StateError("Read aloud isn't available")
-        return await service.speak_piece(piece, None, None)
+        return await service.speak_piece(piece)
+
+    def lens_speech() -> dict[str, Any]:
+        """The chat bar reads as the main window does: the same speed, languages and voices (1.1.77)."""
+        service, ui = getattr(app.state, "natural_voice", None), chat_web.ui_preferences(store)
+        return {
+            "languages": [] if service is None else service.speaks(),
+            "rate": ui.get("read_aloud_rate") or 1,
+            "voice": "",
+            "chosen": None if service is None else voice_natural_web.chosen_voice(service),
+        }
 
     def lens_picture_choice() -> dict[str, Any]:
         quick = getattr(app.state, "imagine_quick", None)
@@ -9804,6 +11595,7 @@ def create_app(
             bar_scope[thread] = frozenset(bar_families[name] for name in tools) | (
                 frozenset({"notebook"}) if notes else frozenset()
             )  # The notebook family only when Ask my notes is on (its tools under their normal policy).
+            lens_chat_used(thread)
             send_message(thread, message, [], pictures, keep_selection=True)
         except (StateError, HTTPException) as exc:
             if made and thread is not None:
@@ -9856,13 +11648,19 @@ def create_app(
             picture_choice=lens_picture_choice,  # BARKIT (1.1.74)
             set_picture_choice=lens_set_picture_choice,
             speak=lens_speak,  # BARREADALOUD (1.1.74)
+            speech=lens_speech,
             bar_set_approval=bar_set_approval,
+            chat_closed=lock_view.chat_closed,
         ),
     )
+    locks.on_shut(store, lens.forget_closed)  # 1.1.77: the bar ends with a chat that is locked now,
+    on_thread_gone(lens.forget)  # and with one that is deleted.
+    locks.CLOSERS.setdefault(store, []).append(lens.lock_now)
     # Assist's Search the web (ASSISTSEARCH): the same start and the same check as Lens's.
     assist.can_search, assist.search_web = lens_can_search, lens_start
     assist.lens = lens
     app.state.lens = lens
+    lens.sight = manager.sight
 
     # Transcribe a window (TRANS, transcribe.py): a finished transcript is kept as a conversation
     # with the selected bot, its text attached as a document (so the bot answers questions about
@@ -9877,7 +11675,9 @@ def create_app(
         saved = None
         try:
             saved = documents.save(
-                kept.text().encode("utf-8"), f"Transcript - {app_name} - {when}.txt"
+                kept.text().encode("utf-8"),
+                f"Transcript - {app_name} - {when}.txt",
+                captions=list(kept.captions) or list(kept.pieces),
             )
             refs = documents.bind(thread, [saved["id"]], None)
         except StateError:
@@ -9914,6 +11714,98 @@ def create_app(
                 pass
             raise
         return thread
+
+    # 1.1.77: Summary and to-dos, the button beside a transcript (transcript_summary.py).
+    def summary_model(chat: str) -> Any:
+        return cloud.model(chat) if cloud is not None and cloud.is_cloud(chat) else None
+
+    async def summary_measure(chat: str, text: str) -> int:
+        return int((await (summary_model(chat) or manager.model).measure([{"role": "user", "content": text}], []))["tokens"])
+
+    async def summary_room(chat: str, text: str) -> dict[str, Any]:
+        """What a message like this leaves free for its documents, beside the bot's instructions, its tools and the reply."""
+        same, asked = temporary_chats.temporary(store, chat), summary_model(chat)
+        if asked is None:
+            found = await manager.measure_draft(chat, text, [])
+            return {"capacity": found["capacity"], "free": found["input_limit"] - found["alone_tokens"], "same": same}
+        schemas = await manager.schemas(chat)
+        messages = [{"role": "system", "content": manager.system_prompt(chat, schemas)}, {"role": "user", "content": text}]
+        found = await asked.measure(messages, schemas)
+        return {"capacity": found["capacity"], "free": context_budget(found)[1] - found["tokens"], "same": same}
+
+    async def summary_ask(chat: str, messages: list[dict[str, str]], tokens: int) -> tuple[str, bool]:
+        from bot_shell.assist import QuietView  # noqa: PLC0415
+
+        asked = summary_model(chat)
+        if asked is not None:
+            answer = await asked.complete(messages, [])
+        else:
+            asked = QuietView(manager.model, tokens)  # Thinking off, in the one inference queue.
+            answer = await router.inference.run(lambda: asked.complete(messages, []))
+        stats = getattr(asked, "last_stats", None)
+        cut = isinstance(stats, dict) and stats.get("finish") == "length"
+        return (str(answer.get("content") or "") if isinstance(answer, dict) else ""), cut
+
+    def summary_beside(chat: str, title: str) -> str:
+        """The new chat, private as its source is: the same bot, folder, lock and cloud model. A temporary chat's own."""
+        if temporary_chats.temporary(store, chat):
+            return chat
+        with store.batch():
+            made = create_thread(store.thread(chat)["bot_id"], title)
+            approval_modes.inherit(store, made)
+            with store.db() as db:
+                for prefix in ("folder:", locks.CHAT):
+                    row = db.execute("SELECT value FROM shell_meta WHERE key=?", (prefix + chat,)).fetchone()
+                    if row is not None:
+                        db.execute("INSERT OR REPLACE INTO shell_meta VALUES (?,?)", (prefix + made, row[0]))
+            picked = cloud.live(chat) if cloud is not None and cloud.is_cloud(chat) else None
+            if picked is not None:
+                apply_pick(made, {"provider": picked["provider"], "model": picked["model"]})
+        if locks.VIEWS.get(store) is not None:
+            locks.VIEWS[store].opened_copy(chat, made)
+        return made
+
+    def summary_undo(source: str, made: str, saved: list[str]) -> None:
+        with contextlib.suppress(Exception), documents.lock, store.db() as db:
+            documents.forget(db, saved)
+        if made != source and not store.events(made, limit=1):
+            lens_unmade(made)
+
+    @app.post("/api/threads/{thread}/documents/{document}/summary")
+    async def transcript_summary_route(thread: str, document: str, request: Request) -> Any:
+        authorize(request)
+        from starlette.responses import StreamingResponse  # noqa: PLC0415
+
+        from bot_shell import transcript_summary  # noqa: PLC0415
+
+        text, title = transcript_summary.checked(await body(request))
+        store.thread(thread)
+        if documents is None or not documents.used_in(thread, document) or await asyncio.to_thread(documents.transcript, document) is None:
+            raise transcript_summary.gone()
+        shared = cloud.optins(thread) if cloud is not None else None
+        if shared is not None and "attachments" not in shared:
+            raise attachments_refused(cloud, thread)
+        if thread in jobs and not jobs[thread].done() and temporary_chats.temporary(store, thread):
+            raise StateError("Wait for the current reply to finish before sending attached files")
+        if shared is None and await assist_model_ready() is not None:
+            raise StateError("No model is loaded yet. Load one from the model picker at the top, then send.")
+        host = transcript_summary.Host(
+            documents, summary_measure, summary_room, summary_ask, summary_beside,
+            lambda chat, said, ids, modes: send_message(chat, said, [], docs=ids, doc_modes=modes, keep_selection=True) and None,
+            summary_undo,
+        )  # fmt: skip
+        steps = transcript_summary.told(transcript_summary.summary(host, thread, document, text, title), {"started": True})
+
+        async def counted() -> AsyncIterator[str]:
+            with track():  # Running work until it ends or the page leaves: a model switch or the idle unload cut it off.
+                async for step in steps:
+                    yield step
+
+        return StreamingResponse(
+            counted(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     app.state.transcript_keep = transcript_keep
     app.state.transcript_open = assist_show
@@ -9957,11 +11849,19 @@ def create_app(
             if lifecycle.closing:
                 raise StateError("Foldmate is stopping.")
             if recovery is not None and recovery.busy:
-                raise StateError("A backup or recovery is running. Load the model afterwards.")
+                raise i18n.error(
+                    StateError,
+                    "error.load_after_recovery",
+                    "A backup or recovery is running. Load the model afterwards.",
+                )
             try:
-                require_idle()
+                require_idle(model=True)
             except StateError:
-                raise StateError("Chat work is running. Load the model when it finishes.") from None
+                raise i18n.error(
+                    StateError,
+                    "error.load_after_chat",
+                    "Foldmate is still working in a chat. Load the model when it has finished.",
+                ) from None
             manager.context_manager.invalidate_usage()
 
         startup.admit = admit_startup_load
@@ -9998,7 +11898,7 @@ def create_app(
         status = await models.status()
         summary = {
             key: status.get(key) for key in ("status", "name", "label", "capacity", "vision")
-        }
+        } | ({"strata": True} if status.get("engine") == local_runtime.STRATA else {})
         if status.get("status") == "ready":
             # The loaded model's thinking levels and the PC's choice for it (1.1.8): the
             # composer's own view, with the desktop's labels.
@@ -10006,10 +11906,10 @@ def create_app(
             summary["reasoning"] = reasoning.view(
                 status.get("reasoning_controls"), reasoning.saved(store, key), key
             )
-        # A load or switch is running: the phone offers Cancel, as the PC's Eject does then.
-        summary["loading"] = bool(status.get("busy")) and status.get("operation") in (
-            "load",
-            "switch",
+        # A load or switch is running: the phone offers Cancel, as the PC's Eject does then. Its own load counts from
+        # the press, while the model folders are still read: the phone follows it only while this says so.
+        summary["loading"] = phone_loading() or (
+            bool(status.get("busy")) and status.get("operation") in ("load", "switch")
         )
         summary["cancelling"] = bool(status.get("cancelling"))
         # A load the phone started that failed after its answer (Load my last model): why, keyed,
@@ -10033,12 +11933,12 @@ def create_app(
                 "at": phone_load["at"],
             } | i18n.keyed(failure)
         if status.get("status") != "ready":
-            # A fixed code only: the last model needs PrismML's engine (set up on the PC).
+            # A fixed code only: the last model needs PrismML's engine or Strata (set up on the PC).
             try:
                 await asyncio.to_thread(autoload_request)
             except AutoloadUnavailable as exc:
-                if getattr(exc, "code", None) == "needs_engine":
-                    summary["hint"] = "needs_engine"
+                if exc.code in remote_web.MODEL_HINTS:
+                    summary["hint"] = exc.code
         return summary
 
     def phone_load_ended(done: asyncio.Future[Any]) -> None:
@@ -10065,7 +11965,10 @@ def create_app(
     async def cancel_model_load() -> dict[str, Any]:
         """The phone's Cancel while a model loads: the PC's Eject then. It never loads one."""
         if models is None:
-            raise StateError("No model is loading")
+            raise i18n.error(StateError, "error.nothing_loading", "No model is loading any more.")
+        if phone_loading() and not models.busy:  # Its load still reads the model folders: nothing has started.
+            phone_load["task"].cancel()
+            return {"cancelled": True, "stopped": True}
         return await models.cancel_load()
 
     # The paired phone's versions of the turn-starting operations: each marks the user message
@@ -10084,6 +11987,7 @@ def create_app(
         camera_note: Any = None,
         scans: Any = None,
         live_view: bool = True,
+        on_screen: bool = False,
     ) -> dict[str, Any]:
         bar_scope.pop(thread, None)
         return send_message(
@@ -10100,7 +12004,59 @@ def create_app(
             camera_note=camera_note,
             scans=scans,
             live_view=live_view,
+            on_screen=on_screen,
         )
+
+    # ---- TEXTBAR (1.1.77, screen_work.py): the text bar over the screen on the phone -------------------------------
+    def turn_state(thread: str) -> dict[str, Any]:
+        """Whether a conversation's turn runs, how its last one ended, and what it does beside the desktop's steps."""
+        now = activity.active.get(thread)
+        stage = None if now is None else "model" if now[0] == "model" else "browser" if now[1] == SPECIALISTS["browser"] else now[0]
+        return {
+            "busy": thread in deciding or (thread in jobs and not jobs[thread].done()),
+            "outcome": turn_outcomes.get(thread),
+            "stage": "person" if thread in activity.person_using else stage,
+        }
+
+    def screen_thread(bot_id: str, text: str, approves: bool) -> str:
+        """The text bar's new chat: a phone's, in the approval mode the person gave this bot, while phones may follow
+        a chat's mode at all (the PC's setting) and this one ``approves`` (its Approve actions: a mode with fewer cards
+        needs it, as raising a chat's mode does). Else it asks, as any chat a phone starts."""
+        thread = phone_thread(bot_id, text)
+        if approves and approval_modes.phones_follow(store):
+            approval_modes.inherit(store, thread)
+        return thread
+
+    async def screen_model_ready(thread: str) -> bool:
+        if models is None or not local_turn(thread, {"research": None, "route": None}):
+            return True
+        listening = getattr(models, "listening", None)
+        return not models.busy and not (callable(listening) and listening() is False)
+
+    async def screen_model_load() -> None:
+        """The model used last, loaded as the phone's own Load my last model does; a load that already runs is waited for."""
+        if not models.busy and not phone_loading():
+            await reload_last_from_phone()
+        while True:
+            found = await model_summary() or {}
+            if found.get("status") == "ready" and not models.busy:
+                return
+            failed = found.get("load_failed")
+            if failed:
+                problem = StateError(str(failed["detail"]))
+                problem.key, problem.vars = failed.get("key"), failed.get("vars") or {}  # type: ignore[attr-defined]
+                raise problem
+            if not found.get("loading") and not models.busy:
+                raise i18n.error(StateError, "work.no_model", "No model could be loaded. Load one on the computer, then send again.")
+            await asyncio.sleep(screen_work.LOAD_LOOK)
+
+    def may_use_desktop(bot_id: str) -> bool:
+        return "desktop_observe" in store.bot(bot_id)["tools"]
+
+    def lend_desktop(thread: str, on: bool) -> None:
+        """Desktop control for this conversation's turn, from a phone that may control the computer itself."""
+        if desktop is not None:
+            (desktop.lent.add if on else desktop.lent.discard)(thread)
 
     async def send_now_from_phone(thread: str, identifier: str) -> dict[str, bool]:
         return await send_queued_now_op(thread, identifier, phone=True)
@@ -10156,10 +12112,6 @@ def create_app(
             raise StateError("Documents need the encrypted desktop host")
         documents.discard(identifier, device=device)
         return {"discarded": True, "cleanup": retention.cleanup()}
-
-    def documents_busy() -> bool:
-        """The PC's one document reader is busy: the phone is refused before sending a body."""
-        return documents is not None and documents.busy()
 
     def upload_kinds() -> dict[str, bool]:
         from bot_shell import documents as document_parsing
@@ -10303,6 +12255,7 @@ def create_app(
                         "size": int(item.get("total_bytes") or item.get("bytes") or 0),
                         "current": bool(loaded) and is_loaded(item, str(loaded)),
                         "recent": item.get("loaded_at") is not None,
+                        "strata": item.get("strata") is True,
                         "fits": fits,
                     }
                 )
@@ -10321,7 +12274,7 @@ def create_app(
         answers within PHONE_LOAD_GRACE seconds; the phone follows GET /api/model."""
         if models is None:
             raise controls_off()
-        if models.busy or models.loading():
+        if models.busy or models.loading() or phone_loading():
             raise coded(
                 i18n.error(
                     StateError,
@@ -10352,7 +12305,7 @@ def create_app(
         lifecycle.track(task)  # Quit's stop of the host's work cancels it, as the tray's load.
         phone_load.update(task=task, at=time.time())
         await asyncio.wait({task}, timeout=PHONE_LOAD_GRACE)
-        if task.done():
+        if task.done() and not task.cancelled():  # Cancelled: the phone's own Cancel, before anything started.
             task.result()  # Its refusal, keyed, for the phone; or the model, ready.
         return dict(await model_summary() or {})
 
@@ -10360,7 +12313,7 @@ def create_app(
         """None when this PC's model can answer a phone's own chat now (remote_control.py)."""
         if models is None:
             return None if manager.model.model_name else "no_model"
-        if models.busy:
+        if models.busy or phone_loading():
             return "model_loading"
         state = (await models.status()).get("status")
         return None if state == "ready" else "model_loading" if state == "loading" else "no_model"
@@ -10380,7 +12333,7 @@ def create_app(
             return "cloud"
         if not getattr(manager.model, "model_name", None):
             return "no_model"
-        return None if manager.sees_images() else "no_vision"
+        return None if manager.sees_images() or (manager.sight is not None and manager.sight.can()) else "no_vision"
 
     def camera_idle(thread: str) -> bool:
         """No reply running, no decision being taken and nothing queued: a message may carry a picture now
@@ -10478,6 +12431,11 @@ def create_app(
             return "no_dictation"
         return "busy" if service.lock.locked() else None
 
+    def speech_warm() -> None:
+        service = getattr(app.state, "dictation", None)
+        if service is not None:
+            service.warm()
+
     async def phone_transcribe(audio: bytes) -> str:
         service = getattr(app.state, "dictation", None)
         if service is None:
@@ -10505,6 +12463,7 @@ def create_app(
         track=track,
         bots=list_bots,
         threads=list_threads,
+        bot_threads=bot_threads,
         thread_data=thread_data,
         create_thread=phone_thread,
         send=send_from_phone,
@@ -10526,13 +12485,15 @@ def create_app(
         # where it has none (macOS).
         imagine=getattr(app.state, "imagine", None),
         desktop_acting=lambda: desktop.acting() if desktop is not None else [],
-        desktop_phone_waits=lambda: sorted(desktop.phone_waits) if desktop is not None else [],
+        desktop_phone_waits=lambda: sorted(desktop.phone_waits) if desktop is not None and not desktop.person_holds() else [],
         # Undo of a coding turn from the phone runs the PC's own path (code_undo_web).
         code_undo_review=undo_ops.review,
         code_undo=undo_ops.perform,
         browser_review=browser_review,
         browser_decide=decide_browser,
         domain_pending=lambda thread: domains.pending(thread) if domains else [],
+        domain_review=lambda thread, call: domains.review(thread, call),
+        domain_decide=decide_domain,
         image=read_image,
         note=note,
         delete_messages=delete_messages,
@@ -10567,6 +12528,9 @@ def create_app(
         **code_terminal.phone_operations(store, terminals),
         upload_image=upload_image_op,
         camera_model=camera_model,
+        # sight.py: Vision on where the model has it, and whether it could be.
+        camera_see=manager.sight.see if manager.sight is not None else None,
+        camera_look=functools.partial(asyncio.to_thread, manager.sight.look) if manager.sight is not None else None,
         camera_idle=camera_idle,
         camera_hold=camera_hold,
         camera_save=camera_save,
@@ -10579,10 +12543,10 @@ def create_app(
         camera_delete=delete_messages,
         saved_off_loop=saved_off_loop,  # MSGOFFLOOP: the phone's message route writes its message as the PC's does.
         speech_state=speech_state,
+        speech_warm=speech_warm,
         transcribe=phone_transcribe,
         upload_document=upload_document_op,
         discard_document=discard_document_op,
-        documents_busy=documents_busy,
         upload_kinds=upload_kinds,
         skill_list=lambda: skills.library(store),
         # 1.1.23: a character deleted from the phone (remote_web.py), with every check of the PC's own bot delete.
@@ -10605,6 +12569,14 @@ def create_app(
         # on the phone), the model picker, and the phone's own chat on this PC's model.
         live_signal=manager.live_signal,
         steer_queued=steer_queued_message,
+        # TEXTBAR (1.1.77, screen_work.py): the text bar over the screen on the phone.
+        turn_state=turn_state,
+        screen_thread=screen_thread,
+        screen_model_ready=screen_model_ready,
+        screen_model_load=screen_model_load,
+        may_use_desktop=may_use_desktop,
+        lend_desktop=lend_desktop,
+        listen_steps=lambda heard: setattr(desktop, "on_step", heard) if desktop is not None else None,
         compact_begin=compact_panel.begin,
         compact_read=compact_panel.read,
         compact_undo=compact_panel.undo,  # 1.1.72 (hunt k parity): the phone undoes the last compaction too.
@@ -10633,13 +12605,14 @@ def create_app(
                     "id": item["id"],
                     "label": item["label"],
                     "route": item["route"],
+                    # Newest first; one that ended, only for the chat that is on it (phone.js).
                     "models": [
-                        {"model": entry["model"], "context": entry["context"]}
-                        for entry in item["models"]
+                        {key: row[key] for key in ("model", "context", "ended") if key in row}
+                        for row in item["pick"]
                     ],
                 }
                 for item in picker.providers()
-                if item["models"]
+                if item["pick"]
             ]
 
         operations.cloud_choices = phone_cloud_choices
@@ -10656,6 +12629,7 @@ def create_app(
     phone_voices = phone_voice.PhoneVoice(store, natural_voice, voice_engines)
     operations.voice_options = phone_voices.options
     operations.voice_speak = phone_voices.speak
+    operations.voice_library = voice_engines
     if manager.fusion is not None:
         from bot_shell import fusion_web
 
@@ -10704,4 +12678,9 @@ def create_app(
     # No gzip here (W616): only this PC's own windows reach this app, over loopback, where packing
     # 3 MB of scripts at level 9 cost each first page load after a start ~0.1 s on the event loop
     # and saved nothing. The phone's apps keep it (remote_web.py).
+    # 1.1.77: the page's own scripts and styles are answered first, before the boundary and the routes (page_files.py).
+    own_files = page_files.listed(ASSETS) | {address: ASSETS / name for address, name in i18n.SCRIPTS.items()}
+    if getattr(app.state, "imagine", None) is not None:
+        own_files |= imagine_web.feature_files(app.state.imagine)
+    app.add_middleware(page_files.PageFiles, files=own_files, host=lambda: f"127.0.0.1:{PORT}", headers=HEADERS)
     return app

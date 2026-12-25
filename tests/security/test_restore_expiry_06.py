@@ -45,15 +45,14 @@ def test_the_setting_comes_back_with_a_restored_backup(tmp_path, days):
     store.close()
 
 
-def test_only_the_setting_comes_back_and_the_other_layout_preferences_start_again(tmp_path):
+def test_the_setting_comes_back_with_the_others(tmp_path):
+    """1.1.77: the theme and the other settings too (recovery_settings.py, test_restore_folders_1177.py)."""
     store, key, _bot, _project, _thread = state(tmp_path)
     chat_web.save_ui_preferences(
         store, {"auto_delete_days": 30, "theme": "light", "skip_trash": True}
     )
     restored = restored_copy(tmp_path, store, key)
-    assert saved_preferences(restored) == {"auto_delete_days": 30}
-    assert chat_web.ui_preferences(restored)["theme"] == chat_web.UI_DEFAULTS["theme"]
-    assert chat_web.ui_preferences(restored)["skip_trash"] is chat_web.UI_DEFAULTS["skip_trash"]
+    assert saved_preferences(restored) == {"auto_delete_days": 30, "theme": "light", "skip_trash": True}
     restored.close()
     store.close()
 

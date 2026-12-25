@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import struct
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -287,7 +288,7 @@ def test_lock_needs_a_password_and_a_confirmation(tmp_path):
     h = build(tmp_path)
     pid = folder_with(h, [put(h.service, 1)])
     none = h.client.post(f"/api/imagine/locked/{pid}/lock", json={"confirm": True})
-    assert none.status_code == 409 and none.json()["key"] == "imagine.locked_need_password_data_memory"
+    assert none.status_code == 409 and none.json()["key"] == "imagine.locked_need_password_privacy"
     locks.set_password(h.store, PASSWORD)
     assert h.client.post(f"/api/imagine/locked/{pid}/lock", json={}).json()["key"] == "imagine.locked_confirm"
     assert h.client.post("/api/imagine/locked/pzzzzzzzzzzzz/lock", json={"confirm": True}).status_code == 404
@@ -634,6 +635,7 @@ SKIPPED = {
     # IMAGINEMEDIA (1.1.61): moves the gallery folder's files as they are; a closed locked folder's items are sealed in
     # Imagine's own folder, not the gallery, so none is read, named or moved (GET /api/imagine/media is swept below).
     "POST /api/imagine/media/move": "moves the gallery folder's files (a closed locked folder's are sealed elsewhere)",
+    "POST /api/imagine/media/open": "1.1.77: File Explorer on the gallery folder itself (a closed locked folder's files aren't in it)",
     # 1.1.59: neither takes or returns a gallery item.
     "POST /api/imagine/cloud/live/refresh": "reads the providers' public model lists and prices (no gallery item)",
     "POST /api/imagine/mcp/cloud-budget": "the person's monthly budget for agents' cloud runs (a number, no gallery item)",
@@ -663,6 +665,10 @@ SKIPPED = {
     "GET /api/imagine/talk/conversation/{talk_id}/said": "the model's audio frames as they come (no gallery item)",
     "POST /api/imagine/talk/voice": "a voice recording the person uploads, kept in talk-voices (no gallery item)",
     "POST /api/imagine/talk/voice/{name}/remove": "removes one of Talk's voices (no gallery item)",
+    # LIDARWORLD (1.1.77, scan_worlds.py): Brush and the world being made from a phone scan; no gallery item.
+    "GET /api/imagine/threed/worlds": "Brush's install and the world being made (no gallery item)",
+    "POST /api/imagine/threed/worlds/brush": "downloads Brush (no gallery item)",
+    "POST /api/imagine/threed/worlds/stop": "stops the world being made (no gallery item)",
 }
 
 
@@ -715,6 +721,13 @@ def test_every_imagine_route_returns_nothing_of_a_closed_locked_folder(tmp_path,
         if secret in text:  # Only as the answer to an id nobody has: the id the request itself sent, said back.
             unknown_status, unknown = ask(method, path, never, pid)
             assert never in unknown and unknown_status == status, (key, status, text[:300])
+    # 1.1.77: a download's mark says no more of a closed folder's item than of one nobody has.
+    drawn = b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+        for kind, body in ((b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(bytes(4))), (b"IEND", b""))
+    )
+    marks = [client.post(f"/api/imagine/photo/mark?ext=png&parts={each}", content=drawn).content for each in (secret, never)]
+    assert marks == [drawn, drawn]
     needles = (secret, PROMPT, NAME, MARKER.decode())
     for record in caplog.records:
         if record.name.startswith("httpx"):
@@ -764,10 +777,39 @@ def test_the_mcp_server_finds_nothing_of_a_locked_folder_open_or_closed(tmp_path
 
 # Every other route of the real table on 2026-11-12, swept by the test above.
 SWEPT = {
+    # 1.1.77 (the Imagine pass): voices and LoRA covers, sets of pictures, the Storyboard's writer, the logos.
+    "GET /api/imagine/audio/samples/{model}/{voice}",
+    "GET /api/imagine/audio/voices/{voice_id}/clip",
+    "GET /api/imagine/fonts",
+    "GET /api/imagine/now",  # 1.1.77: the small answer beside the status: the download, the job, a revision.
+    "GET /api/imagine/loras/cover/{name}",
+    "GET /api/imagine/loras/picture/{key}",
+    "GET /api/imagine/place/{image_id}",  # 1.1.77: a picture made for a place in the app, held in memory until it is taken; never the gallery.
+    "POST /api/imagine/place/done",
+    "GET /api/imagine/loras/shared",
+    "GET /api/imagine/loras/state",
+    "GET /api/imagine/sets/{set_id}",
+    "GET /api/imagine/story/audio/{audio_id}",
+    "GET /imagine-logos/{name}.svg",
+    "POST /api/imagine/loras/bring",
+    "POST /api/imagine/loras/cover",
+    "GET /api/imagine/private",  # 1.1.77: Private's own state (test_imagine_private_1177.py).
+    "POST /api/imagine/private/password",
+    "POST /api/imagine/private/password/remove",
+    "POST /api/imagine/private/password/recover",
+    "POST /api/imagine/private/start-over",
+    "GET /api/imagine/private/drafts",  # The person's own unsaved private work, 423 while Private is shut (test_imagine_private_1177.py).
+    "GET /api/imagine/private/draft",
+    "POST /api/imagine/private/draft",
+    "POST /api/imagine/loras/note",
+    "POST /api/imagine/sets",
+    "POST /api/imagine/sets/{set_id}/stop",
+    "POST /api/imagine/story/write",
     "GET /api/imagine",
     "GET /api/imagine/advanced/picture",
     "GET /api/imagine/advanced/state",
     "GET /api/imagine/agent/planner",
+    "GET /api/imagine/agent/runs/current",
     "GET /api/imagine/agent/runs/{run_id}",
     "GET /api/imagine/audio/support",
     "GET /api/imagine/audio/voices",
@@ -785,7 +827,6 @@ SWEPT = {
     "GET /api/imagine/community/thumb/{token}/{size}",
     "GET /api/imagine/draw/{image_id}/sketch",
     "GET /api/imagine/enhance/status",
-    "GET /api/imagine/explore/cover/{name}",
     "GET /api/imagine/explore/presets",
     "GET /api/imagine/explore/preview/{name}",
     "GET /api/imagine/gallery",
@@ -806,6 +847,7 @@ SWEPT = {
     "GET /api/imagine/motion",  # 1.1.60: the motion maker's state and a made motion's file (no gallery item).
     "GET /api/imagine/motion/{name}",
     "GET /api/imagine/matte",
+    "GET /api/imagine/layers",  # MINGLAYER (1.1.77): Split into layers' state (no gallery item).
     "GET /api/imagine/mcp",
     "GET /api/imagine/mcp/connect",
     "GET /api/imagine/meta/embed",
@@ -826,6 +868,7 @@ SWEPT = {
     "GET /api/imagine/media",
     "GET /api/imagine/storage",
     "GET /api/imagine/story/engine",
+    "GET /api/imagine/animate/exports/{job_id}/file",
     "GET /api/imagine/story/exports/{job_id}",
     "GET /api/imagine/story/motion/{image_id}",
     "GET /api/imagine/story/previews/{job_id}",
@@ -834,6 +877,7 @@ SWEPT = {
     "GET /api/imagine/story/state",
     "GET /api/imagine/studio/encoded/{download}",
     "GET /api/imagine/studio/formats",
+    "GET /api/imagine/studio/import/{upload_id}",
     "GET /api/imagine/studio/projects",
     "GET /api/imagine/studio/projects/{project_id}",
     "GET /api/imagine/styles",
@@ -844,17 +888,26 @@ SWEPT = {
     # 3D1170: the 3D hub reads the gallery through gallery_item and list_gallery, which never see a locked item.
     "GET /api/imagine/threed/library",
     "GET /api/imagine/threed/models/{image_id}/export",
+    "GET /api/imagine/threed/scans/{scan}/export",
     "GET /api/imagine/threed/scans/{scan}/files/{file}",
     "GET /api/imagine/threed/scans/{scan}/model",
     "GET /api/imagine/video/presets",
     "GET /api/imagine/videoedit/export/{job_id}",
     "GET /api/imagine/videoedit/export/{job_id}/file",
+    "GET /api/imagine/videoedit/luts",
+    "GET /api/imagine/videoedit/luts/{lut_id}",
     "GET /api/imagine/videoedit/presets",
     "GET /api/imagine/videoedit/preview/{upload_id}",
     "GET /api/imagine/videoedit/preview/{upload_id}/file",
+    "GET /api/imagine/videoedit/projects",
+    "GET /api/imagine/videoedit/projects/{project_id}",
+    "GET /api/imagine/videoedit/sound/{kind}/{source_id}",
+    "GET /api/imagine/videoedit/treat/{job_id}",
     "GET /api/imagine/videoedit/upload/{upload_id}",
     "GET /api/imagine/videoedit/uploads",
-    "GET /imagine-agent-hero.jpg",
+    "GET /imagine-3d-ideas/{name}.jpg",
+    "GET /imagine-agent-ideas/{name}.jpg",
+    "GET /imagine-pipeline-art/{name}.jpg",
     "GET /imagine-covers/{name}.webp",
     "GET /imagine-features/{name}.{ext}",
     "GET /imagine-styles/{name}.webp",
@@ -867,7 +920,9 @@ SWEPT = {
     "POST /api/imagine/advanced/recipes/rename",
     "POST /api/imagine/agent/plan",
     "POST /api/imagine/agent/run",
+    "POST /api/imagine/agent/runs/{run_id}/answer",
     "POST /api/imagine/agent/runs/{run_id}/cancel",
+    "POST /api/imagine/agent/runs/{run_id}/film",
     "POST /api/imagine/audio/voices",
     "POST /api/imagine/audio/voices/clip",
     "POST /api/imagine/audio/voices/{voice_id}/delete",
@@ -924,6 +979,7 @@ SWEPT = {
     "POST /api/imagine/hf/curated",
     "POST /api/imagine/hf/install",
     "POST /api/imagine/hf/plan",
+    "POST /api/imagine/hf/queue",  # 1.1.77: the open downloads (no gallery item).
     "POST /api/imagine/hf/readme",
     "POST /api/imagine/hf/sizes",
     "POST /api/imagine/import/civitai",
@@ -944,6 +1000,9 @@ SWEPT = {
     "POST /api/imagine/material/pack",  # 773 (1.1.76): the GET's checks, with the page's PNG of a non-PNG picture as the body.
     "POST /api/imagine/motion",  # 1.1.60: makes a motion from its own inputs; reads no gallery item.
     "POST /api/imagine/matte",
+    "POST /api/imagine/layers",  # MINGLAYER (1.1.77): splits the page's own PNG (its body); reads no gallery item.
+    "POST /api/imagine/layers/runtime",
+    "POST /api/imagine/layers/stop",
     "POST /api/imagine/mcp/approvals/{identifier}",
     "POST /api/imagine/mcp/clients",
     "POST /api/imagine/mcp/clients/{identifier}",
@@ -958,6 +1017,7 @@ SWEPT = {
     "POST /api/imagine/own/open",
     "POST /api/imagine/own/remove",
     "POST /api/imagine/own/settings",
+    "POST /api/imagine/photo/mark",
     "POST /api/imagine/photo/save",
     "POST /api/imagine/pipelines/check",
     "POST /api/imagine/pipelines/import",
@@ -979,15 +1039,26 @@ SWEPT = {
     "POST /api/imagine/queue/clear",
     "POST /api/imagine/queue/pause",
     "POST /api/imagine/queue/plot",
+    "POST /api/imagine/queue/told",  # 1.1.77: ids of messages the page showed; it answers the queue, as GET does.
     "POST /api/imagine/queue/{entry_id}/cancel",
     "POST /api/imagine/queue/{entry_id}/move",
     "POST /api/imagine/queue/{entry_id}/next",
     "POST /api/imagine/queue/{entry_id}/again",  # 1.1.44: a copy of a queued job (no gallery item).
     "POST /api/imagine/queue/{entry_id}/resume",
+    "GET /api/imagine/queue/{entry_id}/settings",  # 1.1.77: a queued job's own request; one that names a locked item is gone (scrubber).
+    # 1.1.77 (imagine_trash.py): what was deleted. A locked item is sealed and never goes there.
+    "GET /api/imagine/trash",
+    "GET /api/imagine/trash/{entry_id}/picture",
+    "POST /api/imagine/trash/expire",
+    "POST /api/imagine/trash/empty",
+    "POST /api/imagine/trash/{entry_id}/restore",
+    "POST /api/imagine/trash/{entry_id}/delete",
     "POST /api/imagine/reload-chat",
     "POST /api/imagine/speak/audio",
     "POST /api/imagine/speak/generate",
+    "POST /api/imagine/speak/track",
     "POST /api/imagine/speak/jobs/{job_id}/cancel",
+    "POST /api/imagine/speak/jobs/{job_id}/save",
     "POST /api/imagine/speak/quote",
     "POST /api/imagine/stop",
     "POST /api/imagine/story/audio",
@@ -997,6 +1068,8 @@ SWEPT = {
     "POST /api/imagine/story/engine/install",
     "POST /api/imagine/story/engine/remove",
     "POST /api/imagine/story/estimate",
+    "POST /api/imagine/animate/exports",
+    "POST /api/imagine/animate/exports/{job_id}/frames/{at}",
     "POST /api/imagine/story/export",
     "POST /api/imagine/story/exports/{job_id}/cancel",
     "POST /api/imagine/story/motion",
@@ -1018,15 +1091,24 @@ SWEPT = {
     "POST /api/imagine/threed/models/{image_id}/action",
     "POST /api/imagine/threed/models/{image_id}/poster",
     "POST /api/imagine/threed/scans/{scan}/action",
+    "POST /api/imagine/threed/scans/{scan}/files/{file}/remove",  # A phone scan's own result, never a gallery item.
+    "POST /api/imagine/threed/scans/{scan}/world",  # LIDARWORLD: a phone scan's id only; a gallery id is no scan.
     "POST /api/imagine/uploads",
     "POST /api/imagine/video/{item_id}/poster",
     "POST /api/imagine/videoedit/export",
     "POST /api/imagine/videoedit/export/{job_id}/cancel",
     "POST /api/imagine/videoedit/interchange",
+    "POST /api/imagine/videoedit/luts",
+    "POST /api/imagine/videoedit/luts/{lut_id}/delete",
     "POST /api/imagine/videoedit/preview",
     "POST /api/imagine/videoedit/project",
+    "POST /api/imagine/videoedit/projects",
+    "POST /api/imagine/videoedit/projects/{project_id}/delete",
+    "POST /api/imagine/videoedit/projects/{project_id}/save",
     "POST /api/imagine/videoedit/scenes",
     "POST /api/imagine/videoedit/silences",
+    "POST /api/imagine/videoedit/treat",
+    "POST /api/imagine/videoedit/treat/{job_id}/cancel",
     "POST /api/imagine/videoedit/upload",
     "POST /api/imagine/videoedit/uploads/clear",
     "POST /api/imagine/workflow/check",
@@ -1373,6 +1455,37 @@ def test_review2_1_storyboards_studio_and_pipelines_still_load_and_save_after_a_
     c.post(f"/api/imagine/locked/{pid}/remove", json={"password": PASSWORD})
     assert c.get(f"/api/imagine/gallery/{secret}/file").status_code == 200  # The item works there again.
     assert c.get(f"/api/imagine/studio/projects/{studio['id']}").json()["clips"][0]["item"] == secret
+
+
+def test_a_kept_video_project_shows_nothing_of_an_item_locked_away(tmp_path):
+    """1.1.77: a kept timeline has its clips' names (a gallery clip's is its prompt), a title (its first clip's name) and a
+    small picture. All of a locked item's go at the lock; the clip itself stays and works again once the lock is off."""
+    h = build(tmp_path)
+    secret, other = put(h.service, 1, kind="video"), put(h.service, 2, kind="video", prompt="an open meadow", marker=b"OPENMARKER")
+    cover, plain = "data:image/jpeg;base64,PROMPTCANARY", "data:image/jpeg;base64,AAAA"
+
+    def timeline(*clips: tuple[str, str]) -> dict:
+        return {"app": "videoedit", "version": 1, "title": clips[0][1][:20], "fps": 30, "size": "1080p", "tracks": [{"id": "v", "kind": "video", "name": "Video 1"}],
+                "clips": [{"id": f"c{n}", "track": "v", "kind": "video", "start": n * 2, "duration": 2, "name": name, "source": {"kind": "gallery", "id": item}}
+                          for n, (item, name) in enumerate(clips)]}
+
+    c = h.client
+    made = [c.post("/api/imagine/videoedit/projects", json={"title": file["title"], "file": file, "cover": picture}).json()["id"]
+            for file, picture in ((timeline((secret, PROMPT), (other, "an open meadow")), cover), (timeline((other, "an open meadow")), plain))]
+    assert PROMPT[:20] in c.get("/api/imagine/videoedit/projects").text  # The control.
+    pid = locked_folder(h, [secret])
+    listed = {line["id"]: line for line in c.get("/api/imagine/videoedit/projects").json()["items"]}
+    assert (listed[made[0]]["title"], listed[made[0]]["cover"], listed[made[0]]["clips"]) == ("", "", 2)
+    assert (listed[made[1]]["title"], listed[made[1]]["cover"]) == ("an open meadow", plain)
+    opened = c.get(f"/api/imagine/videoedit/projects/{made[0]}")
+    assert PROMPT not in opened.text and [clip["name"] for clip in opened.json()["file"]["clips"]] == ["", "an open meadow"]
+    # An editor left open with it writes it back: nothing of the item comes with it.
+    late = c.post(f"/api/imagine/videoedit/projects/{made[0]}/save", json={"title": PROMPT[:20], "file": timeline((secret, PROMPT)), "cover": cover})
+    assert late.status_code == 200
+    for path in (Path(h.service.root) / "video-editor" / "projects").glob("*.json"):
+        assert "PROMPTCANARY" not in path.read_text(encoding="utf-8") and PROMPT[:20] not in path.read_text(encoding="utf-8")
+    c.post(f"/api/imagine/locked/{pid}/remove", json={"password": PASSWORD})
+    assert c.get(f"/api/imagine/videoedit/projects/{made[0]}").json()["file"]["clips"][0]["source"]["id"] == secret
 
 
 def test_review2_2_exports_and_a_running_jobs_folder_survive_a_lock_its_preview_does_not(tmp_path):

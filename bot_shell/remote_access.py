@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 
 import uvicorn
 
-from bot_shell import hidden_chars, qr_code
+from bot_shell import hidden_chars, i18n, qr_code
 from bot_shell.desktop import LAYOUT
 from bot_shell.secure_store import atomic_write, dpapi
 from bot_shell.store import StateError
@@ -140,6 +140,21 @@ def terminal_once(device: Any) -> None:
     device[TERMINAL_MARK] = True
 
 
+# 1.1.77 (ACCOUNTS): turning the account connection on lets every phone paired over the private link use it, once: it is the same
+# phone, already trusted with the same things over Tor, and a tick for each would be one more thing to set up. The mark keeps a
+# later switch-off in the Remote tab; saving a phone's permissions marks it too.
+RELAY_MARK = "relay_on_1177"
+
+
+def relay_once(device: Any) -> None:
+    if not isinstance(device, dict) or device.get(RELAY_MARK) is True or not isinstance(device.get("capabilities"), list):
+        return
+    if device.get("via") == "onion":
+        chosen = set(device["capabilities"]) | {"relay"}
+        device["capabilities"] = [c for c in CAPABILITIES if c in chosen]
+        device[RELAY_MARK] = True
+
+
 def usable_bots(device: dict[str, Any], companions: set[str] | frozenset[str]) -> list[str]:
     """1.1.68 (PHONECOMP): the bots a paired phone may see and use: its own (the ones ticked for it, and the characters
     it made or added), and, with "companions", every companion of this PC (``companions``: characters.ids)."""
@@ -149,6 +164,7 @@ def usable_bots(device: dict[str, Any], companions: set[str] | frozenset[str]) -
     return own + sorted(set(companions) - set(own))
 
 
+MAX_PHONE_BOTS = 64  # The bots ticked for one phone, and the companions it made.
 OFFER_SECONDS = 300
 CLAIM_SECONDS = 300
 CLAIM_PICKUP_SECONDS = 60  # After an approval, however late: the phone's next poll collects it.
@@ -208,6 +224,26 @@ class RemoteError(StateError):
             self.code = code
 
 
+def refused(status: int, said: i18n.Text, code: str | None = None) -> RemoteError:
+    """A RemoteError the page and the phone say in their own language (the key and values travel with it; 1.1.77)."""
+    exc = RemoteError(status, said.text, code)
+    exc.key, exc.vars = said.key, dict(said.vars)  # type: ignore[attr-defined]
+    return exc
+
+
+LAN_OFF = i18n.fixed(i18n.text("phone.lan_off", "The same Wi-Fi connection is off on the PC."))
+NOT_PERMITTED = i18n.text(
+    "phone.not_permitted", "This phone isn't allowed to do that. Change its permissions on your computer, under Remote."
+)
+
+
+def not_permitted(words: str) -> RemoteError:
+    """A permission this phone doesn't have: its English names it, a translated page says NOT_PERMITTED."""
+    exc = RemoteError(403, f"This phone may not {words}. Change its permissions on the PC.", "not_permitted")
+    exc.key = NOT_PERMITTED.key  # type: ignore[attr-defined]
+    return exc
+
+
 def clean_key(value: Any) -> str | None:
     """The phone's stable key for this install (1.1.10): printable, at most 100 characters."""
     if isinstance(value, str) and 1 <= len(value) <= 100 and value.isprintable():
@@ -252,7 +288,11 @@ def normalize_origin(value: Any) -> str:
     ):
         raise StateError(problem)
     if port not in {None, *PORTS}:
-        raise StateError("Tailscale Serve only offers HTTPS on port 443, 8443 or 10000")
+        raise i18n.error(
+            StateError,
+            "remote.tailscale_port",
+            "Tailscale only offers this on port 443, 8443 or 10000. Use one of these in the address, or leave the port out.",
+        )
     return f"https://{parsed.hostname}" + ("" if port in {None, 443} else f":{port}")
 
 
@@ -460,13 +500,18 @@ class RemoteStore:
         with self.lock:
             if via == "onion":
                 if not isinstance(address, str) or not ONION.fullmatch(address):
-                    raise StateError("Turn on the private link first")
+                    raise i18n.error(StateError, "remote.private_link_first", "Turn on the private link first")
             elif via != "tailnet":
                 raise StateError("Choose how the phone connects")
             elif not self.enabled:
                 raise StateError("Turn on remote access and enter your Tailscale address first")
             if len(self.data["devices"]) >= MAX_DEVICES:
-                raise StateError(f"At most {MAX_DEVICES} phones can be paired; revoke one first")
+                raise i18n.error(
+                    StateError,
+                    "remote.phones_full",
+                    "At most {count} phones can be paired. Remove one first, then pair this one.",
+                    count=MAX_DEVICES,
+                )
             code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
             expires = self.clock() + OFFER_SECONDS
             self.offer = {"digest": digest(code), "expires": expires, "failures": 0, "via": via}
@@ -503,8 +548,9 @@ class RemoteStore:
                 recent = [t for t in self.attempts.get(via, []) if t > now - ATTEMPT_WINDOW]
                 if len(recent) >= CLAIM_ATTEMPTS:
                     self.attempts[via] = recent
-                    raise RemoteError(
-                        429, "Too many pairing attempts. Wait a minute, then try again."
+                    raise refused(
+                        429,
+                        i18n.text("phone.pair_too_many", "Too many pairing attempts. Wait a minute, then try again."),
                     )
                 self.attempts[via] = [*recent, now]
             # One device's wrong guesses must not lock pairing for everyone else.
@@ -518,9 +564,12 @@ class RemoteStore:
                 len(self.failures) >= GLOBAL_FAILURES
                 or len(self.login_failures.get(who, [])) >= LOGIN_FAILURES
             ):
-                raise RemoteError(
+                raise refused(
                     429,
-                    "Too many pairing attempts. Wait 10 minutes, then create a new code on the PC.",
+                    i18n.text(
+                        "phone.pair_too_many_code",
+                        "Too many pairing attempts. Wait 10 minutes, then create a new code on the PC.",
+                    ),
                 )
             supplied = re.sub(r"[\s-]", "", code).upper() if isinstance(code, str) else ""
             offer = self.offer
@@ -537,9 +586,12 @@ class RemoteStore:
                     offer["failures"] += 1
                     if offer["failures"] >= OFFER_FAILURES or offer["expires"] <= now:
                         self.offer = None  # Too many guesses burn the code.
-                raise RemoteError(
+                raise refused(
                     403,
-                    "That pairing code is wrong, expired or already used. Create a new one on the PC.",
+                    i18n.text(
+                        "phone.pair_code_wrong",
+                        "That pairing code is wrong, expired or already used. Create a new one on the PC.",
+                    ),
                 )
             self.offer = None  # Single use, even if the phone never finishes.
             # An approved claim waits only for its phone's repeat poll: it holds no pairing slot.
@@ -549,7 +601,13 @@ class RemoteStore:
                 c for c in self.claims.values() if c["expires"] > now and c["state"] == "waiting"
             ]
             if len(waiting) >= 3:
-                raise RemoteError(429, "Finish the phone requests waiting on the PC first")
+                raise refused(
+                    429,
+                    i18n.text(
+                        "phone.pair_others_wait",
+                        "Other phones are waiting for an answer on the PC. Answer those there first.",
+                    ),
+                )
             token = secrets.token_urlsafe(32)
             claim: dict[str, Any] = {
                 "id": secrets.token_hex(8),
@@ -675,7 +733,7 @@ class RemoteStore:
         if (
             not isinstance(bots, list)
             or (not bots and not (isinstance(capabilities, list) and "companions" in capabilities))
-            or len(bots) > 64
+            or len(bots) > MAX_PHONE_BOTS
             or not all(isinstance(b, str) and b in known_bots for b in bots)
         ):
             raise StateError("Choose at least one bot this phone may use")
@@ -738,7 +796,11 @@ class RemoteStore:
         with self.lock:
             claim = self.claims.get(claim_id) if isinstance(claim_id, str) else None
             if claim is None or claim["state"] != "waiting" or claim["expires"] <= now:
-                raise StateError("This phone request expired or was already answered")
+                raise i18n.error(
+                    StateError,
+                    "remote.request_gone",
+                    "This phone's request has expired or was already answered. Start again from the phone.",
+                )
             if not approve:
                 self.end_claim(claim, "denied")
                 return None
@@ -751,14 +813,23 @@ class RemoteStore:
                 claim["mistakes"] += 1
                 if claim["mistakes"] >= VERIFY_MISTAKES:
                     self.end_claim(claim, "code_mismatch")
-                    raise StateError(
-                        "The number was wrong three times, so this phone's pairing was stopped. Start again from the phone."
+                    raise i18n.error(
+                        StateError,
+                        "remote.number_wrong_thrice",
+                        "The number was wrong three times, so this phone's pairing was stopped. Start again from the phone.",
                     )
-                raise StateError(
-                    "That code doesn't match the one on the phone. Check the phone and try again."
+                raise i18n.error(
+                    StateError,
+                    "remote.number_wrong",
+                    "That code doesn't match the one on the phone. Check the phone and try again.",
                 )
             if len(self.data["devices"]) >= MAX_DEVICES:
-                raise StateError(f"At most {MAX_DEVICES} phones can be paired; revoke one first")
+                raise i18n.error(
+                    StateError,
+                    "remote.phones_full",
+                    "At most {count} phones can be paired. Remove one first, then pair this one.",
+                    count=MAX_DEVICES,
+                )
             device = {
                 "id": secrets.token_hex(8),
                 "name": clean_name(name if name is not None else claim["name"]),
@@ -767,6 +838,8 @@ class RemoteStore:
                 "tailnet_login": claim["login"],
                 "via": claim.get("via", "tailnet"),
             } | self.permissions(bots, capabilities, known_bots) | {IMAGINE_MARK: True, COMPANIONS_MARK: True, TERMINAL_MARK: True}
+            if self.data.get("relay_enabled") is True:
+                device[RELAY_MARK] = True  # Its tick on the pairing card is the person's answer.
             self.data["devices"][device["id"]] = device
             self.save()
             claim["state"], claim["device"] = "approved", device["id"]
@@ -879,17 +952,47 @@ class RemoteStore:
         with self.lock:
             device = self.data["devices"].get(device_id) if isinstance(device_id, str) else None
             if device is None:
-                raise StateError("That phone is no longer paired")
-            device.update(self.permissions(bots, capabilities, known_bots))
+                raise i18n.error(StateError, "remote.phone_gone", "That phone isn't paired any more.")
+            device.update(self.permissions(bots, capabilities, known_bots) | {RELAY_MARK: True})
             if name is not None:
                 device["name"] = clean_name(name)
             self.save()
             return dict(device)
 
+    def add_bot(self, device_id: str, bot: str, known_bots: set[str]) -> None:
+        """One more bot for a paired phone (a companion it made or added), beside those it has now, read under the
+        lock. 1.1.77: without any deleted since; one of those used to refuse the whole list."""
+        with self.lock:
+            device = self.data["devices"].get(device_id)
+            if device is None:
+                raise i18n.error(StateError, "remote.phone_gone", "That phone isn't paired any more.")
+            kept = [item for item in device["bots"] if item in known_bots and item != bot]
+            if len(kept) >= MAX_PHONE_BOTS:
+                raise i18n.error(
+                    StateError,
+                    "remote.phone_bots_full",
+                    "This phone already has {count} bots, the most it can have. Take one away on your computer (Settings & tools → Remote → Permissions), then try again.",
+                    count=MAX_PHONE_BOTS,
+                )
+            device.update(
+                self.permissions([*kept, bot], device["capabilities"], known_bots | {bot})
+            )
+            self.save()
+
+    def remove_bot(self, bot: str) -> None:
+        """A deleted bot leaves every phone's list (1.1.77). Not through permissions(): a phone whose only bot it was
+        keeps its pairing, with no bot until the person ticks one."""
+        with self.lock:
+            holders = [device for device in self.data["devices"].values() if bot in device["bots"]]
+            for device in holders:
+                device["bots"] = [item for item in device["bots"] if item != bot]
+            if holders:
+                self.save()
+
     def revoke(self, device_id: Any) -> None:
         with self.lock:
             if not isinstance(device_id, str) or device_id not in self.data["devices"]:
-                raise StateError("That phone is no longer paired")
+                raise i18n.error(StateError, "remote.phone_gone", "That phone isn't paired any more.")
             self.data["devices"].pop(device_id)
             self.data["sessions"] = {
                 k: v for k, v in self.data["sessions"].items() if v["device"] != device_id
@@ -1013,7 +1116,7 @@ class RemoteStore:
         now = self.clock()
         with self.lock:
             if key in self.data["used"]:
-                raise RemoteError(409, "This approval was already decided")
+                raise refused(409, i18n.text("phone.approval_decided", "This approval was already answered."))
             used = {k: v for k, v in self.data["used"].items() if v > now - REQUEST_SECONDS}
             if len(used) >= USED_LIMIT:
                 for k in sorted(used, key=used.__getitem__)[: len(used) - USED_LIMIT + 1]:
@@ -1055,6 +1158,12 @@ class RemoteStore:
             "capabilities": [{"id": c, "label": LABELS[c]} for c in CAPABILITIES],
             "computer_name": self.computer_name,
         }
+
+    def last_used(self, now: float) -> float | None:
+        """When any signed-in phone last asked for anything (in memory, renewed on every request), or None."""
+        with self.lock:
+            used = [s.get("used", s["created"]) for s in self.data["sessions"].values() if self.live(s, now)]
+        return max((t for t in used if isinstance(t, int | float)), default=None)
 
     def device_view(
         self, device: dict[str, Any], bot_names: dict[str, str], now: float
@@ -1118,6 +1227,7 @@ class Gateway:
         self.options = options or {}  # Tests only: e.g. a local TLS certificate.
         self.server: QuietServer | None = None
         self.task: asyncio.Task[None] | None = None
+        self.turn = asyncio.Lock()  # One start or stop at a time: the listeners open beside the window's start (web.py's lifespan).
         self.error: str | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         # Kept-alive connections (the private link only): the peer address uvicorn gave each one,
@@ -1182,9 +1292,17 @@ class Gateway:
         )
 
     async def start(self, app: Any) -> None:
+        async with self.turn:
+            await self._start(app)
+
+    async def stop(self) -> None:
+        async with self.turn:
+            await self._stop()
+
+    async def _start(self, app: Any) -> None:
         if self.running:
             return
-        await self.stop()
+        await self._stop()
         if port_listening(self.port):
             self.error = f"Port {self.port} is already used by another program."
             raise StateError(self.error)
@@ -1226,11 +1344,11 @@ class Gateway:
                 break
             await asyncio.sleep(0.02)
         if not self.running:
-            await self.stop()
+            await self._stop()
             self.error = self.error or "The phone listener did not start."
             raise StateError(self.error)
 
-    async def stop(self) -> None:
+    async def _stop(self) -> None:
         server, task = self.server, self.task
         self.server = self.task = None
         self.kept = {}  # The server's shutdown below closes every connection.

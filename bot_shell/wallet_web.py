@@ -36,6 +36,7 @@ from bot_shell import (
     wallet_import,
     wallet_memory,
     wallet_session,
+    wallet_site,
 )
 from bot_shell.secure_store import dpapi
 from bot_shell.wallet import IDLE_DEFAULT, KINDS, Wallet, WalletLocked
@@ -56,10 +57,12 @@ IDLE_MINUTES = range(1, 61)
 LOCKED_CODE = "wallet_locked"
 SETUP_CHOICE = "Choose a master passphrase, or choose this Windows account only."
 AMOUNT_SHAPE = "Enter each limit as an amount, such as 100.00."
-AMOUNT_RANGE = f"A limit is from 0.01 to {wallet.MAX_MINOR // 100}.00."
+AMOUNT_RANGE = "A limit is from 0.01 to 10000000.00."  # wallet.MAX_MINOR; a fixed text, for the page's table.
+SITE_SHAPE = "Type each site as just its name, such as github.com."
 INVALID = "Invalid request"
 CONFIRM_DELETE = "Confirm before this item moves to Recently deleted."
 CONFIRM_PURGE = "Confirm before this item is deleted for good."
+CONFIRM_ASIDE = "Confirm before a new Wallet is started."
 NEW_PHRASE = "Enter the new passphrase, or choose to remove it."
 KIND_FIELDS = "Choose a kind of item and fill in its fields."
 IDLE_RANGE = "Choose an idle time from 1 to 60 minutes."
@@ -102,6 +105,25 @@ def minor(value: Any) -> int | None:
     if not 1 <= cents <= wallet.MAX_MINOR:
         raise HTTPException(400, AMOUNT_RANGE)
     return cents
+
+
+def typed_sites(fields: dict[str, Any]) -> dict[str, Any]:
+    """An item's fields with each site that was pasted as a page's address ("https://github.com/login")
+    as its host, read by the rule the address bar is read by (wallet_site.page_host). The Wallet
+    itself still takes exact hosts only, and refuses anything else."""
+    sites = fields.get("sites")
+    if not isinstance(sites, list):
+        return fields
+
+    def host(site: Any) -> Any:
+        if not isinstance(site, str) or "/" not in site:
+            return site
+        try:
+            return wallet_site.page_host(site)
+        except wallet.WalletError:
+            raise HTTPException(400, SITE_SHAPE) from None
+
+    return fields | {"sites": [host(site) for site in sites]}
 
 
 def text_or_none(value: Any) -> str | None:
@@ -176,8 +198,8 @@ def install(
         # The held values follow the Wallet's items: after an unlock and after every item change.
         wallet_session.register(vault)
 
-    # Whether Windows Hello is set up on this PC, as last asked (the provider remembers it a while;
-    # asking may start a process, so only GET /api/wallet asks, in a thread).
+    # Whether Windows Hello is set up on this PC, as last asked. Asking may start a process and take
+    # seconds, so only Sign-in and recovery, the page that shows it, asks (GET /api/wallet?hello=1).
     seen = {"hello": False}
 
     async def hello_check() -> None:
@@ -195,8 +217,10 @@ def install(
 
     @app.get("/api/wallet")
     async def wallet_status(request: Request) -> dict[str, Any]:
+        """The whole view, at once, with Windows Hello as last asked. "?hello=1" asks Windows first."""
         authorize(request)
-        await hello_check()
+        if request.query_params.get("hello") == "1":
+            await hello_check()
         return view_now()
 
     @app.get("/api/wallet/state")
@@ -228,15 +252,30 @@ def install(
                 idle_seconds=IDLE_DEFAULT,
             )
 
-        locked_as_code(create)
+        await threaded(create)
         sync()
+        return view_now()
+
+    @app.post("/api/wallet/set-aside")
+    async def wallet_set_aside(request: Request) -> dict[str, Any]:
+        """A Wallet that can't be opened makes room for a new one (Wallet.set_aside): its files are
+        renamed in the profile folder, never deleted. Refused while it is open."""
+        authorize(request)
+        confirmed(await body(request), CONFIRM_ASIDE)
+        hello = vault.hello_credential()
+        locked_as_code(vault.set_aside)
+        wallet_session.locked()
+        await asyncio.to_thread(keeper.clear_now)  # A copied value goes, as with a lock.
+        if hello is not None:
+            with contextlib.suppress(Exception):  # Windows forgets the old Wallet's key; it opens nothing here now.
+                await asyncio.to_thread(HELLO.forget, hello)
         return view_now()
 
     @app.post("/api/wallet/unlock")
     async def wallet_unlock(request: Request) -> dict[str, Any]:
         authorize(request)
         passphrase = text_or_none((await body(request)).get("passphrase"))
-        locked_as_code(lambda: vault.unlock(passphrase))
+        await threaded(lambda: vault.unlock(passphrase))
         sync()
         return view_now()
 
@@ -262,7 +301,7 @@ def install(
             if not isinstance(new, str) or not new:
                 raise HTTPException(400, NEW_PHRASE)
         hello = vault.hello_credential()
-        locked_as_code(lambda: vault.change_passphrase(current, new))
+        await threaded(lambda: vault.change_passphrase(current, new))
         if hello is not None and vault.hello_credential() is None:
             # Removing the passphrase removed Windows Hello's record: Windows forgets this Wallet's key too.
             with contextlib.suppress(Exception):  # The record is gone; the key alone opens nothing.
@@ -372,7 +411,7 @@ def install(
         kind, fields = data.get("kind"), data.get("fields")
         if not isinstance(kind, str) or kind not in KINDS or not isinstance(fields, dict):
             raise HTTPException(400, KIND_FIELDS)
-        handle = locked_as_code(lambda: vault.add(kind, fields))
+        handle = locked_as_code(lambda: vault.add(kind, typed_sites(fields)))
         sync()
         return {"handle": handle} | items_view(vault)
 
@@ -383,7 +422,7 @@ def install(
         fields = (await body(request)).get("fields")
         if not isinstance(fields, dict):
             raise HTTPException(400, KIND_FIELDS)
-        locked_as_code(lambda: vault.update(handle, fields))
+        locked_as_code(lambda: vault.update(handle, typed_sites(fields)))
         sync()
         return items_view(vault)
 
@@ -417,19 +456,25 @@ def install(
         page's own view: the code is never sent to the model, and the key never leaves the host.
         It asks what Copy code asks (review L6): a POST, as Copy is, and the master passphrase
         typed within the last two minutes; when it is older, the answer is the code
-        "wallet_passphrase" and the page asks for it."""
+        "wallet_passphrase" and the page asks for it. "auto": the box reading the next code by
+        itself, which is no use of the Wallet and never keeps it unlocked."""
         authorize(request)
-        passphrase = text_or_none((await body(request)).get("passphrase"))
-        if passphrase is not None:
-            try:
-                locked_as_code(lambda: vault.confirm_passphrase(passphrase))
-            except WalletLocked:
-                raise
-            except wallet.WalletError as exc:
-                if str(exc) == wallet.PHRASE_WRONG:  # Copy's words say nothing was copied.
-                    raise wallet.WalletError(wallet.PHRASE_WRONG_SHOW) from None
-                raise
-        return locked_as_code(lambda: vault.totp_view(handle))
+        data = await body(request)
+        passphrase = text_or_none(data.get("passphrase"))
+        auto = data.get("auto") is True and passphrase is None
+
+        def code() -> dict[str, Any]:
+            if passphrase is not None:
+                try:
+                    vault.confirm_passphrase(passphrase)
+                except wallet.WalletError as exc:
+                    if str(exc) == wallet.PHRASE_WRONG:  # Copy's words say nothing was copied.
+                        raise wallet.WalletError(wallet.PHRASE_WRONG_SHOW) from None
+                    raise
+            with vault.untouched() if auto else contextlib.nullcontext():
+                return vault.totp_view(handle)
+
+        return await threaded(code)
 
     @app.post("/api/wallet/items/{handle}/copy")
     async def wallet_copy(handle: str, request: Request) -> dict[str, Any]:
@@ -445,7 +490,7 @@ def install(
             raise HTTPException(400, COPY_FIELD)
         passphrase = text_or_none(data.get("passphrase"))
         if field in ("password", "totp_code") and passphrase is not None:
-            locked_as_code(lambda: vault.confirm_passphrase(passphrase))
+            await threaded(lambda: vault.confirm_passphrase(passphrase))
         secret = locked_as_code(lambda: vault.secret_for(handle, field, purpose="copy"))
         await asyncio.to_thread(keeper.copy, secret)
         return {"copied": field, "clear_seconds": wallet_clipboard.CLEAR_SECONDS}
@@ -482,7 +527,7 @@ def install(
         enabled = data.get("enabled")
         passphrase = text_or_none(data.get("passphrase"))
         typed = text_or_none(data.get("confirm"))
-        locked_as_code(
+        await threaded(
             lambda: vault.set_purchase_check(enabled, passphrase=passphrase, confirm=typed)
         )
         return view_now()
@@ -494,7 +539,7 @@ def install(
         data = await body(request)
         enabled = data.get("enabled")
         passphrase = text_or_none(data.get("passphrase"))
-        locked_as_code(lambda: vault.set_full_access_no_ask(enabled, passphrase=passphrase))
+        await threaded(lambda: vault.set_full_access_no_ask(enabled, passphrase=passphrase))
         return view_now()
 
     @app.get("/api/wallet/health")

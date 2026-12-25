@@ -1099,6 +1099,38 @@ async def test_the_direct_channel_reads_a_network_failure_as_unreachable(tmp_pat
     # The Updater removes the .part and keeps the small update for the next try (tested above).
 
 
+async def test_an_engine_that_sets_itself_up_never_makes_the_update_a_full_one(installed, tmp_path, monkeypatch):
+    """1.1.77: Foldmate's engine fetches what it lacks by itself. The folder it keeps those files in looked like the
+    installer's waiting payload, so wherever its setup was cut off, or can't work, every update was the full installer."""
+    manager, base, target, _ = installed
+    key = Ed25519PrivateKey.generate()
+    delta = make_delta(tmp_path / "built.delta", base, target, tmp_path / "next").read_bytes()
+    published = release_folder(tmp_path, key, base, target, delta_bytes=delta)
+    monkeypatch.setattr(desktop_delta, "Installation", lambda: manager)
+    updater = updater_for(tmp_path, key, published, base["release_id"], engine=(True, False))
+    view = await updater.check()
+    assert view["update"]["path"] == "full" and view["update"]["reason"] == "engine_pending"  # The installer's to finish.
+    updater.itself = lambda: True
+    view = await updater.check()
+    assert view["update"]["path"] == "small" and updater.delta["images"] == []
+    updater.engine = lambda release: (True, True)  # An engine is here, and lacks what this version pins.
+    view = await updater.check()
+    assert view["update"]["path"] == "full" and view["update"]["reason"] == "engine_pending"
+
+
+def test_only_foldmates_own_engine_with_published_parts_goes_on_by_itself(monkeypatch):
+    from bot_shell import container_engine, engine_payload_pins
+
+    monkeypatch.setattr(engine_payload_pins, "PIECES", (object(),))
+    monkeypatch.setattr(container_engine, "_chosen", "foldmate")
+    assert updates._engine_itself() is True
+    monkeypatch.setattr(container_engine, "_chosen", "docker")
+    assert updates._engine_itself() is False  # Only the installer's step replaces Docker Desktop.
+    monkeypatch.setattr(container_engine, "_chosen", "foldmate")
+    monkeypatch.setattr(engine_payload_pins, "PIECES", ())
+    assert updates._engine_itself() is False  # Nothing to fetch: the installer brings it.
+
+
 def test_r391_f3_the_installed_updater_asks_the_engines_own_record_and_a_fake_doesnt(
     tmp_path, monkeypatch
 ):

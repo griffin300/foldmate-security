@@ -119,19 +119,20 @@ def test_every_change_needs_the_password_and_a_wrong_one_counts(tmp_path):
         # Without a lock password the options can't be set at all.
         locks.remove_password(store, PASSWORD)
         refused = client.post("/api/locks/options", json=body, headers=headers)
-        assert refused.status_code == 409 and "Set a lock password first" in refused.text
+        assert refused.status_code == 409 and "Set a password first" in refused.text
         locks.set_password(store, PASSWORD)
-        for _ in range(locks.FREE_TRIES - 1):
+        # No password at all is refused the same way, but isn't a try (1.1.77).
+        missing = client.post(
+            "/api/locks/options", json={"idle_minutes": 5, "on_switch": True}, headers=headers
+        )
+        assert missing.status_code == 409 and "isn't right" in missing.text
+        # The fifth wrong try starts the wait, which the lock's other routes share: then even the right one waits.
+        for _ in range(locks.FREE_TRIES):
             wrong = client.post(
                 "/api/locks/options", json=body | {"password": "wrong words"}, headers=headers
             )
             assert wrong.status_code == 409 and "isn't right" in wrong.text
         assert locks.options(store) == OFF
-        # The fifth wrong try starts the wait, which the lock's other routes share: then even the right one waits.
-        waiting = client.post(
-            "/api/locks/options", json={"idle_minutes": 5, "on_switch": True}, headers=headers
-        )
-        assert waiting.status_code == 409 and "isn't right" in waiting.text
         blocked = client.post("/api/locks/options", json=body, headers=headers)
         assert blocked.status_code == 409 and "Too many tries" in blocked.text
         assert locks.options(store) == OFF

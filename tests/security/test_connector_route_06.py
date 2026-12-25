@@ -31,6 +31,7 @@ METADATA_URL = "https://auth.example.com/.well-known/openid-configuration"
 DIRECT_PROXY = "socks5://direct-egress:1080"
 SEARXNG_DIRECT = "http://searxng-direct:8080"
 DISCOVER = {"operation": "discover", "endpoint": URL, "bearer": TOKEN}
+CALL = DISCOVER | {"operation": "call", "name": "create_record", "arguments": {}, "expected_hash": "0" * 64, "version": "2025-06-18"}
 GRAPH = {"operation": "graph", "method": "GET", "url": GRAPH_URL, "bearer": TOKEN}
 OAUTH = {"operation": "get_json", "url": METADATA_URL}
 
@@ -164,8 +165,8 @@ async def test_a_relay_without_the_direct_route_keeps_tor_and_never_the_reverse(
 )
 async def test_an_inconsistent_capability_answer_is_refused_before_any_call(monkeypatch, answer):
     seen = fake_relay(monkeypatch, answer)
-    # The check runs inside the call's try, as it always has: the failure reads as "could not be verified".
-    with pytest.raises(ConnectorError, match="could not be verified"):
+    # The check runs inside the call's try, as it always has: it reads as Foldmate's own service not being ready.
+    with pytest.raises(ConnectorError, match="private web service isn't ready"):
         await domain_client.exchange(False, DISCOVER, route=DIRECT)
     assert calls(seen) == []  # Nothing is sent to the relay's call endpoint.
 
@@ -173,9 +174,11 @@ async def test_an_inconsistent_capability_answer_is_refused_before_any_call(monk
 async def test_a_failed_direct_call_is_not_retried_on_tor(monkeypatch):
     seen = fake_relay(monkeypatch, capability(["tor", "direct"]), fail="connect")
     with pytest.raises(ConnectorError) as failed:
-        await domain_client.exchange(False, DISCOVER, route=DIRECT)
+        await domain_client.exchange(False, CALL, route=DIRECT)
     assert "no Tor fallback or automatic retry was used." in str(failed.value)
-    assert calls(seen) == [("/admin/connections/mcp", "direct")]  # One attempt, on Direct only.
+    with pytest.raises(ConnectorError, match="private web service isn't ready"):
+        await domain_client.exchange(False, DISCOVER, route=DIRECT)  # Reading a tool list changes nothing: no warning.
+    assert calls(seen) == [("/admin/connections/mcp", "direct")] * 2  # One attempt each, on Direct only.
 
 
 @pytest.mark.parametrize("fail", ["connect", "http"])

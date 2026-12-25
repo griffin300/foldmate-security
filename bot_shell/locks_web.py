@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 
-from bot_shell import folders, i18n, locks, zero_retention
+from bot_shell import folders, i18n, imagine_vault, locks, zero_retention
 from bot_shell.store import StateError, Store
 
 
@@ -146,11 +146,13 @@ def install(
         data = await body(request)
 
         def change() -> None:
-            if not locks.has_password(store):
-                raise i18n.error(
-                    StateError, "locks.options_need_password", "Set a lock password first."
-                )
-            view.check(data.get("password"))
+            vault = imagine_vault.VAULTS.get(store)
+            if locks.has_password(store):
+                view.check(data.get("password"))
+            elif vault is not None and vault.has_password():  # Only Private is locked: Imagine's own password.
+                vault.check(data.get("password"))
+            else:
+                raise i18n.error(StateError, "locks.options_need_password", "Set a password first.")
             locks.set_options(
                 store,
                 {"idle_minutes": data.get("idle_minutes"), "on_switch": data.get("on_switch")},
@@ -206,7 +208,7 @@ def install(
     # ---- one folder (LOCKS: a locked folder covers the chats inside it, at any depth) ----
     def known(identifier: str) -> str:
         if not folders.FOLDER_ID.fullmatch(identifier):
-            raise StateError("Unknown folder")
+            raise StateError("That folder no longer exists")
         return identifier
 
     @app.post("/api/folders/{folder}/lock")

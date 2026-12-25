@@ -56,6 +56,7 @@ ROUTES = [
     ("POST", "/api/wallet/hello"),
     ("POST", "/api/wallet/unlock-hello"),
     ("POST", "/api/wallet/confirm-hello"),
+    ("POST", "/api/wallet/set-aside"),
 ]
 
 

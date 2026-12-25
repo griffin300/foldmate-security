@@ -6,6 +6,7 @@ Each release of Foldmate gets a tag here with the exact source it was built from
 
 | Tag | Foldmate version | Source commit |
 |---|---|---|
+| `v1.1.77` | 1.1.77 (released 2026-12-24) | `21d1b76a48e8bfe44080d41087446b030f6d6695` |
 | `v1.1.76-r2` | 1.1.76, adds the local web server | `b91442096a3f4de2e4406c4a56e6332d99d8be99` |
 | `v1.1.76` | 1.1.76 (released 2026-12-08) | `b91442096a3f4de2e4406c4a56e6332d99d8be99` |
 

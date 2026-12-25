@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import tarfile
 from pathlib import Path
@@ -22,9 +23,9 @@ from types import SimpleNamespace
 import pytest
 
 from bot_shell import container_engine as ce
+from bot_shell import engine_fetch, release_manifest
 from bot_shell import engine_offline as eo
 from bot_shell import engine_payload_pins as pins
-from bot_shell import release_manifest
 from tests.security import old_updates_client
 from tests.security import test_engine_offline_287 as engine_287
 from tests.security.test_number_versions_337 import build_args, tree
@@ -138,9 +139,8 @@ def test_an_installers_whole_payload_is_imported_as_before_even_with_the_images_
     assert world.offline.current() and world.offline.pending() == "import"
     good = (target / pins.file(payload.images[0])).read_bytes()
     (target / pins.file(payload.images[0])).write_bytes(good[:100] + b"!" + good[101:])
-    assert run(world.offline.at_launch()).code == "payload"  # Hashed: the damage is found.
-    (target / pins.file(payload.images[0])).write_bytes(good)
-    assert run(world.offline.at_launch()) == eo.Outcome("ok")
+    # Hashed: the damage is found and the file goes. Its image is in the engine already, so it isn't wanted again (1.1.77).
+    assert run(world.offline.at_launch()) == eo.Outcome("ok") and world.asked == []
     assert world.engine.loads == 0 and world.installed == [world.installed[0]]  # All here.
     assert not (payload.folder / "payload").exists()  # The installer's 4 GB go.
     recorded = eo.installed_record(payload.folder)
@@ -217,18 +217,19 @@ def test_the_same_release_without_a_payload_has_nothing_to_do(world, payload):
 
 
 @pytest.mark.windows_only  # Windows-only: 527's engine reads its payload through a drvfs mount of a Windows folder (not on macOS)
-def test_an_update_whose_images_arent_here_and_brought_none_says_so(world, payload, monkeypatch):
+def test_an_update_whose_images_arent_here_and_brought_none_downloads_them(world, payload, monkeypatch):
     recorded = imported(world, payload)
     changed = dict(recorded["images"], app="sha256:" + "0" * 64)
     eo.write_record(payload.folder / eo.INSTALL, {**recorded, "images": changed})
     update(monkeypatch, payload, keep_payload=False)
-    assert world.offline.pending() == "missing"
-    assert run(world.offline.at_launch()) == eo.Outcome("error", "payload", eo.MISSING_PAYLOAD)
-    assert world.engine.calls == []
+    assert world.offline.pending() == "download"
+    world.engine.present.discard(payload.images[0].id.removeprefix("sha256:"))
+    assert run(world.offline.at_launch()) == eo.Outcome("error", "offline", engine_fetch.OFFLINE)
+    assert world.asked == ["app"] and len(world.installed) == 1  # That one alone, and no second distro.
 
 
 @pytest.mark.windows_only  # Windows-only: 527's engine reads its payload through a drvfs mount of a Windows folder (not on macOS)
-def test_an_image_gone_from_the_engine_is_said_and_the_next_installer_brings_it(
+def test_an_image_gone_from_the_engine_is_forgotten_and_the_next_installer_brings_it(
     world, payload, monkeypatch
 ):
     imported(world, payload)
@@ -236,13 +237,13 @@ def test_an_image_gone_from_the_engine_is_said_and_the_next_installer_brings_it(
     world.engine.present.discard(gone.id.removeprefix("sha256:"))
     update(monkeypatch, payload, keep_payload=False)
     outcome = run(world.offline.at_launch())
-    assert outcome == eo.Outcome("error", "images", eo.MISSING_IMAGE.format(role=gone.role))
+    assert outcome.code == "offline" and world.asked == [gone.role]
     assert not any(
         c[:3] == ["podman", "image", "tag"] for c in world.engine.calls
     )  # Nothing named.
     recorded = json.loads((payload.folder / eo.INSTALL).read_bytes())
     assert recorded["images"] == {} and recorded["release"] is None  # The installer's Check: fails.
-    assert not world.offline.current() and world.offline.pending() == "missing"
+    assert not world.offline.current() and world.offline.pending() == "download"
 
 
 async def test_install_refreshes_offline_even_under_lockdown(jobs, monkeypatch):
@@ -257,14 +258,18 @@ async def test_install_refreshes_offline_even_under_lockdown(jobs, monkeypatch):
     assert job["state"] == "done" and jobs.setup.launched == 1
 
 
-async def test_install_says_only_the_installer_brings_missing_images(jobs):
-    from bot_shell.store import StateError
+async def test_install_downloads_missing_images_but_never_under_lockdown(jobs, monkeypatch):
+    from bot_shell import lockdown
 
-    jobs.setup.pending_state = "missing"
-    with pytest.raises(StateError) as raised:
+    jobs.setup.pending_state = "download"
+    monkeypatch.setattr(lockdown, "_active", True)
+    with pytest.raises(lockdown.LockdownError):
         jobs.jobs.install()
-    assert str(raised.value) == eo.MISSING_PAYLOAD
     assert jobs.setup.launched == 0 and jobs.jobs.task is None  # Nothing started or downloaded.
+    monkeypatch.setattr(lockdown, "_active", False)
+    jobs.jobs.install()
+    await jobs.jobs.task
+    assert jobs.setup.launched == 1 and jobs.jobs.job["state"] == "done"
 
 
 @pytest.mark.windows_only  # Windows-only: 527's engine reads its payload through a drvfs mount of a Windows folder (not on macOS)
@@ -283,7 +288,8 @@ def test_a_refresh_waits_its_turn_and_needs_wsl(world, payload, monkeypatch):
     world.there = False
     assert run(world.offline.at_launch()).code == "wsl_missing"
     world.there = True
-    (payload.folder / eo.LOCK).write_text("1", encoding="utf-8")
+    # A process that runs: since 1.1.77 the lock of one that ended holds nobody up (test_engine_offline_287.py).
+    (payload.folder / eo.LOCK).write_text(str(os.getpid()), encoding="utf-8")
     assert run(world.offline.at_launch()).code == "busy"
 
 
@@ -332,7 +338,7 @@ def test_a_small_updates_payload_missing_an_image_the_engine_lacks_loads_nothing
     target = update(monkeypatch, payload, keep_payload=False)
     next_app(monkeypatch, payload, target)
     outcome = run(world.offline.at_launch())
-    assert outcome == eo.Outcome("error", "images", eo.MISSING_IMAGE.format(role=lacking.role))
+    assert outcome.code == "offline" and world.asked == [lacking.role]  # Wanted, and this PC is offline.
     assert world.engine.loads == 0  # Known before anything was loaded.
 
 
@@ -343,8 +349,8 @@ def test_a_small_updates_damaged_archive_is_refused_before_anything(world, paylo
     new, data = next_app(monkeypatch, payload, target)
     # One flipped byte inside (a tar ends in zero padding, so its last byte proves nothing).
     (target / pins.file(new)).write_bytes(data[:100] + bytes([data[100] ^ 1]) + data[101:])
-    assert run(world.offline.at_launch()).code == "payload"
-    assert world.engine.loads == 0 and world.engine.calls == []
+    assert run(world.offline.at_launch()).code == "offline" and world.asked == [new.role]
+    assert world.engine.loads == 0 and not (target / pins.file(new)).exists()  # The damaged file is gone.
 
 
 def test_a_payload_is_whole_only_with_its_packages_and_every_image(world, payload):
@@ -356,10 +362,10 @@ def test_a_payload_is_whole_only_with_its_packages_and_every_image(world, payloa
 
 
 def test_a_small_updates_payload_never_makes_a_new_distro(world, payload, monkeypatch):
-    """A PC without Foldmate's engine (a fresh one) needs the installer's whole payload."""
+    """A PC without Foldmate's engine (a fresh one) needs all of it: the rest is downloaded first (1.1.77)."""
     target = update(monkeypatch, payload, keep_payload=False)
     next_app(monkeypatch, payload, target)
-    assert run(world.offline.at_launch()) == eo.Outcome("error", "payload", eo.MISSING_PAYLOAD)
+    assert run(world.offline.at_launch()).code == "offline" and world.asked == ["packages"]
     assert world.installed == [] and world.engine.loads == 0
     assert ce.ENGINE_DISTRO not in world.distros
 
@@ -580,7 +586,7 @@ def archived_record(archive, version, inputs=None):
 
 @pytest.fixture
 def release_world(tmp_path, monkeypatch):
-    """A 0.4.2 release tree and bundle, an archive of 4 older bundles, their frozen pins (no build
+    """A 0.4.2 release tree and bundle, an archive of 5 older bundles, their frozen pins (no build
     Python: scripts.make_installer.frozen_pins answers from this table) and a payload."""
     import scripts.make_installer as installer
 
@@ -593,6 +599,8 @@ def release_world(tmp_path, monkeypatch):
     for index, (version, frozen_pins) in enumerate(
         [
             ("2026.10.12", frozen("2026.10.12")),
+            # 1.1.77 looks at 4 bases, not 3: this one takes the 4th place, so 2026.10.12 stays the one past them.
+            ("2026.10.12.1", frozen("2026.10.12.1", engines=["llama-b10000-bin-win-cpu-x64.zip"])),
             ("2026.10.13", frozen("2026.10.13", engines=["llama-b10000-bin-win-cpu-x64.zip"])),
             ("0.4.0", frozen("0.4.0", ids={**IDS, "app": "sha256:" + "0" * 64})),
             ("0.4.1", frozen("0.4.1")),
@@ -630,8 +638,8 @@ def test_a_release_offers_small_updates_from_its_latest_bases(release_world, cap
         version: release_manifest.verify(world.archive / version / "LocalBot")["release_id"][:16]
         for version in ("0.4.0", "0.4.1", "2026.10.13", "2026.10.12")
     }
-    # The 3 latest bases: 0.4.1 (same images), 0.4.0 (its app image differs); 2026.10.13's
-    # engine pins differ, so none; 2026.10.12 is a 4th base, past BASES.
+    # The 4 latest bases: 0.4.1 (same images), 0.4.0 (its app image differs); 2026.10.13's
+    # and 2026.10.12.1's engine pins differ, so none; 2026.10.12 is a 5th base, past BASES (4 since 1.1.77).
     assert set(froms) == {ids["0.4.1"], ids["0.4.0"]}
     assert froms[ids["0.4.1"]]["images"] == [] and froms[ids["0.4.0"]]["images"] == ["app"]
     assert manifest["images"] == [
@@ -955,12 +963,7 @@ def test_a_release_installer_gets_its_build_record(monkeypatch, tmp_path):
     from tests.security import test_vc_runtime_installer_308 as installer_308
 
     module, _ = installer_308.make_installer(monkeypatch, tmp_path)
-    redist = tmp_path / "vc_redist.x64.exe"
-    redist.write_bytes(b"stands in for Microsoft's installer")
-    monkeypatch.setattr(
-        module.vc_runtime, "REDIST_SHA256", hashlib.sha256(redist.read_bytes()).hexdigest()
-    )
-    installer_308.build(module, monkeypatch, tmp_path, "--vc-redist", str(redist))
+    installer_308.build(module, monkeypatch, tmp_path)
     built = tmp_path / "out" / f"Foldmate-Setup-{module.RELEASE}.exe"
     record = json.loads(module.build_record(built).read_bytes())
     assert record["version"] == module.RELEASE and record["release_id"] == "0" * 16
@@ -1075,3 +1078,33 @@ def test_frozen_pins_read_the_engine_and_runtime_pins_from_their_constants():
             *(digit * 64 for digit in "5123"),
         ]
     )
+
+
+@pytest.mark.parametrize("reader", ["raises", "none"])
+def test_frozen_pins_read_the_pins_own_module_where_a_bundle_has_it(reader):
+    pins = script("frozen_pins")
+    code = {
+        "local_llama.runtimes": compile("PINNED = 1", "runtimes", "exec"),
+        "local_llama.vc_runtime": compile(VC, "vc_runtime", "exec"),
+        "local_llama.llama_pins": compile(f"A = ('llama-b13489-bin-win-cpu-x64.zip', 5, {'6' * 64!r})", "llama_pins", "exec"),
+    }
+    extract = code.__getitem__ if reader == "raises" else code.get
+    assert pins.engine_files_of(extract) == sorted(["llama-b13489-bin-win-cpu-x64.zip", "vc_redist.x64.exe", "3" * 64, "6" * 64])
+    assert pins.engine_files_of(extract, (pins.RUNTIME_PINS,)) == sorted(["vc_redist.x64.exe", "3" * 64])
+    assert not pins.engines_come(extract)
+    code["bot_shell.engine_current"] = compile("", "engine_current", "exec")
+    assert pins.engines_come(extract)
+
+
+@pytest.mark.parametrize(
+    ("come", "runtime", "crosses"),
+    [(True, "3", True), (True, "4", False), (False, "3", False)],
+    ids=["the app fetches them", "another Visual C++ runtime", "an app that doesn't"],
+)
+def test_a_small_update_crosses_an_engine_pin_the_app_fetches_itself(come, runtime, crosses):
+    """1.1.76 to 1.1.77: a small update carries no engine; b11583 runs until bot_shell/engine_current.py brought b13489."""
+    release = {"data_compatibility": 1, "files": {}}
+    base = {"engine_files": ["llama-b11583-bin-win-cpu-x64.zip"], "runtime_files": ["3" * 64], "engines_come": False}
+    target = {"engine_files": ["llama-b13489-bin-win-cpu-x64.zip"], "runtime_files": [runtime * 64], "engines_come": come}
+    reason = script("make_release").omit_reason(release, release, base, target, INPUTS, INPUTS)
+    assert reason is None if crosses else "Visual C++ runtime" in reason

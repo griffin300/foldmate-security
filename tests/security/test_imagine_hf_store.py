@@ -115,6 +115,7 @@ def test_the_metadata_adapter_is_the_one_the_store_reads():
         "revision": REV,
         "gated": False,
         "license": "apache-2.0",
+        "base_model": "example/base",  # 1.1.77: which entry's settings its file runs with (Store.original_of).
         "files": [{"path": "only-Q4_0.gguf", "size": 2048, "sha256": SHA}],
     }
 

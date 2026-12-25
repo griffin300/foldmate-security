@@ -14,6 +14,7 @@ Synthetic profiles and a scripted turn; no desktop action, no model, no network.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from unittest.mock import AsyncMock
 
@@ -47,6 +48,18 @@ def desktop_host(store):  # noqa: F811
 
 def hand_over(store, thread):  # noqa: F811
     return store.queue(thread, HAND_OVER, {"reason": "Which fixture option?", "options": OPTIONS}, approval=True, ttl=900)
+
+
+async def rested(store, thread):  # noqa: F811
+    """The turn an answered card started has ended (no model here: at once, but not in no time). Until then the
+    conversation is working, and its next card's answer is refused as any message would be."""
+    for _ in range(400):
+        with store.db() as db:
+            row = db.execute("SELECT value FROM shell_meta WHERE key=?", ("turn:" + thread,)).fetchone()
+        if row is None or row[0] != "running":
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the turn never ended")
 
 
 def test_bar_decision_refuses_what_it_cannot_check():
@@ -114,6 +127,7 @@ async def test_a_hand_over_choice_saves_the_same_from_the_bar_and_main_chat(stor
         # The choice: saved as main chat saves it.
         done = await decide({"call": from_bar, "approve": True, "version": card["version"], "choice": "Option B"})
         assert done.status_code == 200, done.text
+        await rested(store, thread)
         async with host.client() as main:
             unlocked = await main.post("/api/unlock", json={"key": "launch-1"}, headers={"Origin": ORIGIN})
             main_headers = {"Origin": ORIGIN, "X-CSRF-Token": unlocked.json()["csrf"]}
@@ -176,8 +190,9 @@ async def test_the_badge_is_main_chats_mode_and_changes_through_its_checks(store
             assert (await page.get(f"/api/lens/session/{bar}?turns=0")).json()["approval"]["reason"] == "lockdown"
         finally:
             lockdown._active = False
-        # An automation's conversation always asks: its badge can't change, and a pick is refused.
+        # A Code project's automation runs only what was listed for it: its badge can't change, and a pick is refused.
         monkeypatch.setattr(approval_modes, "automated", lambda _store, found: found == thread)
+        monkeypatch.setattr(approval_modes, "code_run", lambda _store, found: found == thread)
         view = (await page.get(f"/api/lens/session/{bar}?turns=0")).json()["approval"]
         assert view["mode"] == "ask" and view["can_change"] is False and view["reason"] == "automation"
         automated = await page.post("/api/lens/bar/approval", json={"id": bar, "mode": "auto"}, headers=headers)

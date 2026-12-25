@@ -57,6 +57,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from bot_shell import lockdown
 from bot_shell.version import RELEASE
+from mcp_bridge import web_address
 
 PRODUCT = "foldmate"
 FORMAT = 1
@@ -86,6 +87,9 @@ PACKAGE = re.compile(rf"foldmate-{VERSION.pattern}\.zip", re.ASCII)
 # PC runs, and any web-engine image whose ID changed, as their own release files.
 DELTA = re.compile(rf"foldmate-{VERSION.pattern}-from-[0-9a-f]{{16}}\.delta", re.ASCII)
 IMAGE = re.compile(rf"foldmate-{VERSION.pattern}-image-[a-z][a-z0-9-]{{0,30}}\.tar", re.ASCII)
+# One part of the engine's images (1.1.77, bot_shell/engine_update.py): a layer or an image's config, named by the start of
+# its own SHA-256. The app's engine pins hold each one's exact size and SHA-256; the manifest never names them.
+LAYER = re.compile(rf"foldmate-{VERSION.pattern}-layer-[0-9a-f]{{32}}\.xz", re.ASCII)
 ROLE = re.compile(r"[a-z][a-z0-9-]{0,30}", re.ASCII)
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 MAX_DELTA = 300 * 1024 * 1024
@@ -200,6 +204,10 @@ class UpdateUnreachable(UpdateError):
 class UpdateOutage(UpdateUnreachable):
     """The release host answered 502, 503 or 504: its outage, not a connection error. A signature that
     gets one is passed to the backup host as a 404 is (B1161-22); a connection error still ends there."""
+
+
+class RangeIgnored(UpdateError):
+    """The release host answered a download's second half with something else: it starts again (``resume``)."""
 
 
 class UpdateMissing(UpdateError):
@@ -324,6 +332,7 @@ def check_manifest(data: Any) -> dict[str, Any]:
     if channel not in CHANNELS:
         raise UpdateError("The update's channel is unknown")
     deltas, images = small_updates(data, version)
+    engine = engine_parts(data)
     return {
         "version": version,
         "released": released,
@@ -337,7 +346,32 @@ def check_manifest(data: Any) -> dict[str, Any]:
         "channel": channel,
         "deltas": deltas,
         "images": images,
+        "engine": engine,
     }
+
+
+ENGINE_PART = re.compile(r"[0-9a-f]{32}", re.ASCII)
+MAX_PARTS = 400
+
+
+def engine_parts(data: dict[str, Any]) -> dict[str, Any] | None:
+    """The manifest's optional ``engine`` (1.1.77; older Foldmates don't read it): which release exported this release's
+    engine images, and the size of each part an installed engine may still need, so the offer can say how much follows the
+    app in the background. Sizes to show, nothing more: what is downloaded is pinned in the new version itself. Anything
+    malformed is no statement at all, and never blocks an update."""
+    entry = data.get("engine")
+    if not isinstance(entry, dict):
+        return None
+    release, parts = entry.get("release"), entry.get("parts")
+    if not isinstance(release, str) or not VERSION.fullmatch(release):
+        return None
+    if not isinstance(parts, dict) or len(parts) > MAX_PARTS:
+        return None
+    if not all(
+        ENGINE_PART.fullmatch(blob) and type(size) is int and 64 <= size <= MAX_IMAGE for blob, size in parts.items()
+    ):
+        return None
+    return {"release": release, "parts": dict(parts)}
 
 
 def small_updates(
@@ -425,6 +459,19 @@ class Transport(Protocol):
         self, name: str, target: Path, limit: int, progress: Progress | None = None
     ) -> None: ...
 
+    async def resume(
+        self, name: str, target: Path, size: int, progress: Progress | None = None
+    ) -> None: ...
+
+
+def held(target: Path, size: int) -> int:
+    """How much of a ``size`` byte download ``target`` already holds, to go on from there; 0 for anything unexpected."""
+    try:
+        there = target.stat().st_size if target.is_file() and not target.is_symlink() else 0
+    except OSError:
+        return 0
+    return there if there <= size else 0
+
 
 class FolderTransport:
     """A release folder on this PC (a test channel, or an update copied over by hand)."""
@@ -464,6 +511,26 @@ class FolderTransport:
                     await asyncio.sleep(0)
         except OSError as error:
             raise write_failure(error, "The release package couldn't be copied") from None
+
+    async def resume(
+        self, name: str, target: Path, size: int, progress: Progress | None = None
+    ) -> None:
+        """``stream``, going on after what ``target`` holds from an earlier try."""
+        source, start = self._path(name), held(target, size)
+        try:
+            if not source.is_file() or source.stat().st_size != size:
+                raise UpdateError("The release file is missing or has another size")
+            with source.open("rb") as reader, target.open("ab" if start else "wb") as writer:
+                reader.seek(start)
+                written = start
+                while chunk := reader.read(COPY_CHUNK):
+                    writer.write(chunk)
+                    written += len(chunk)
+                    if progress is not None:
+                        progress(written)
+                    await asyncio.sleep(0)
+        except OSError as error:
+            raise write_failure(error, "The release file couldn't be copied") from None
 
 
 class RelayTransport:
@@ -508,7 +575,7 @@ class RelayTransport:
 
         if hub.PLATFORM == "darwin":
             raise UpdateError(
-                "On a Mac, Foldmate can't check for updates through Tor yet (there's no private "
+                "On a Mac, Foldmate can't check for updates through Tor (there's no private "
                 "relay there). Nothing was checked."
             )
         stale = False
@@ -521,7 +588,7 @@ class RelayTransport:
                     stale = True
                 else:
                     async with client.stream(
-                        "POST", hub.RELAY + UPDATE_ROUTE, headers=headers, json=request
+                        "POST", web_address.at(hub.RELAY) + UPDATE_ROUTE, headers=headers, json=request
                     ) as response:
                         if response.status_code in (409, 502):  # The relay's own fixed words.
                             raise UpdateError(await hub.relay_detail(response, RELAY_REFUSED))
@@ -573,6 +640,37 @@ class DirectTransport(RelayTransport):
     def __init__(self, client: Callable[[], Any] | None = None) -> None:
         self.make = client
 
+    async def resume(
+        self, name: str, target: Path, size: int, progress: Progress | None = None
+    ) -> None:
+        """``stream`` for a file of exactly ``size`` bytes, going on after what ``target`` holds from a try that was cut
+        off (1.1.77, the engine's parts). A host that doesn't do that sends it whole again. What arrives is still
+        checked in full by the caller."""
+        start = held(target, size)
+        if start == size:
+            return
+        try:
+            await self._append(name, target, size, start, progress)
+        except RangeIgnored:
+            await self._append(name, target, size, 0, progress)
+
+    async def _append(
+        self, name: str, target: Path, size: int, start: int, progress: Progress | None
+    ) -> None:
+        try:
+            with target.open("ab" if start else "wb") as handle:
+                async with contextlib.aclosing(
+                    self._chunks({"name": name, "size": size, "start": start}, size)
+                ) as chunks:
+                    written = start
+                    async for chunk in chunks:
+                        handle.write(chunk)
+                        written += len(chunk)
+                        if progress is not None:
+                            progress(written)
+        except OSError as error:
+            raise write_failure(error, save_failure(error)) from None
+
     def locate(self, name: str, size: int | None) -> tuple[str, int]:
         return direct_file(name, size)
 
@@ -587,8 +685,17 @@ class DirectTransport(RelayTransport):
         lockdown.refuse("updates")
         if self.make is not None:
             return self.make()
-        return httpx.AsyncClient(
-            trust_env=False, follow_redirects=False, timeout=httpx.Timeout(60, connect=20)
+        from bot_shell import loopback_http, steady
+
+        def allowed() -> bool:
+            lockdown.refuse("updates")
+            return True
+
+        return httpx.AsyncClient(  # A connection that turns slow or drops is replaced; never several at once (steady.py).
+            transport=steady.Transport(allowed=allowed, several=False, verify=loopback_http.tls(), trust_env=False),
+            trust_env=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(60, connect=20),
         )
 
     async def _chunks(self, request: dict[str, Any], size: int | None) -> Any:
@@ -598,11 +705,14 @@ class DirectTransport(RelayTransport):
         from app.model_hub.protocol import HubError
 
         url, limit = self.locate(request["name"], size)
+        start = request.get("start", 0)  # A cut-off download goes on from here (``resume``).
         headers = {
             "User-Agent": hosted.USER_AGENT,
             "Accept": "application/octet-stream",
             "Accept-Encoding": "identity",
         }
+        if start:
+            headers["Range"] = f"bytes={start}-"
         try:
             async with self.client() as client:
                 url = self.checked(url)
@@ -636,9 +746,13 @@ class DirectTransport(RelayTransport):
                         )
                     if response.status_code in (502, 503, 504):  # The host's outage, not the release's (B1160-13).
                         raise UpdateOutage(self.unreachable)
-                    if response.status_code != 200:
+                    if start:
+                        rest = f"bytes {start}-{limit - 1}/{limit}"
+                        if response.status_code != 206 or response.headers.get("content-range") != rest:
+                            raise RangeIgnored("The release host sends this file only as a whole")
+                    elif response.status_code != 200:
                         raise UpdateError(
-                            "The update file was not accepted; no retry or fallback was used"
+                            "The update file was not accepted"
                         )
                     if response.headers.get("content-encoding", "identity").lower() != "identity":
                         raise UpdateError("Compressed update downloads are not accepted")
@@ -646,10 +760,10 @@ class DirectTransport(RelayTransport):
                     if length is not None and (
                         not length.isdigit()
                         or int(length) > limit
-                        or (size is not None and int(length) != size)
+                        or (size is not None and int(length) != size - start)
                     ):
                         raise UpdateError("The update file's size doesn't match its release")
-                    received = 0
+                    received = start
                     async for chunk in response.aiter_raw(chunk_size=COPY_CHUNK):
                         lockdown.refuse("updates")  # Lockdown may come on mid-transfer.
                         received += len(chunk)
@@ -683,9 +797,10 @@ WEB_UNSIZED = {
     "manifest.json.sig": "stable/manifest.json.sig",
     "beta-manifest.json": "beta/manifest.json",
     "beta-manifest.json.sig": "beta/manifest.json.sig",
+    "models.json": "stable/models.json",  # The signed model list's head (1.1.77); the list it names stands beside it.
 }
 WEB_PATH = re.compile(
-    rf"/(?:(?:stable|beta)/manifest\.json(?:\.sig)?|releases/v{VERSION.pattern}/[A-Za-z0-9._-]{{1,120}})", re.ASCII
+    rf"/(?:(?:stable|beta)/manifest\.json(?:\.sig)?|stable/models(?:-\d{{10}})?\.json|releases/v{VERSION.pattern}/[A-Za-z0-9._-]{{1,120}})", re.ASCII
 )
 
 
@@ -696,6 +811,8 @@ def web_file(name: str, size: int | None) -> tuple[str, int]:
 
     if size is None and name in WEB_UNSIZED:
         return f"{WEB_ORIGIN}/{WEB_UNSIZED[name]}", hosted.UNSIZED[name]
+    if size is None and hosted.MODEL_LIST.fullmatch(name):
+        return f"{WEB_ORIGIN}/stable/{name}", hosted.MAX_MODEL_LIST
     version, limit = sized_file(name, size)
     return f"{WEB_ORIGIN}/releases/v{version}/{name}", limit
 
@@ -832,6 +949,10 @@ class FallbackTransport:
         lockdown.refuse("updates")
         await self.attempt(name, lambda source: source.stream(name, target, limit, progress))
 
+    async def resume(self, name: str, target: Path, size: int, progress: Progress | None = None) -> None:
+        lockdown.refuse("updates")
+        await self.attempt(name, lambda source: source.resume(name, target, size, progress))
+
 
 def sized_file(name: str, size: int | None) -> tuple[str, int]:
     """A tagged release file's version and exact size: a package, installer, delta or image (batch 334), its size
@@ -841,6 +962,7 @@ def sized_file(name: str, size: int | None) -> tuple[str, int]:
         (INSTALLER, MAX_INSTALLER),
         (DELTA, MAX_DELTA),
         (IMAGE, MAX_IMAGE),
+        (LAYER, MAX_IMAGE),
     )
     for pattern, cap in sized:
         if size is not None and pattern.fullmatch(name):
@@ -864,13 +986,14 @@ def direct_file(name: str, size: int | None) -> tuple[str, int]:
         latest, tagged = hosted.paths()
     except HubError as error:
         raise UpdateError(str(error)) from None
-    if size is None and name in hosted.UNSIZED:
-        return hosted.unsized_url(name), hosted.UNSIZED[name]
+    if size is None and (limit := hosted.unsized_limit(name)) is not None:
+        return hosted.unsized_url(name), limit
     sized = (
         (PACKAGE, MAX_PACKAGE),
         (INSTALLER, MAX_INSTALLER),
         (DELTA, MAX_DELTA),
         (IMAGE, MAX_IMAGE),
+        (LAYER, MAX_IMAGE),
     )
     for pattern, cap in sized:
         if size is not None and pattern.fullmatch(name):
@@ -884,7 +1007,10 @@ def direct_file(name: str, size: int | None) -> tuple[str, int]:
 
 
 UPDATE_ROUTE = "/admin/model-hub/update-file"
-RELAY_REFUSED = "The Tor relay refused the update request; nothing was retried."
+RELAY_REFUSED = "The Tor relay refused the update request."
+
+
+CHANNEL_KINDS = ("folder", "relay", "direct", "web")  # The support bundle names them too (support_bundle.FACTS).
 
 
 def load_channel(root: Path) -> dict[str, Any] | None:
@@ -896,7 +1022,7 @@ def load_channel(root: Path) -> dict[str, Any] | None:
         return None
     except (OSError, ValueError):
         raise UpdateError("The update channel file is unreadable") from None
-    if not isinstance(data, dict) or data.get("kind") not in {"folder", "relay", "direct", "web"}:
+    if not isinstance(data, dict) or data.get("kind") not in CHANNEL_KINDS:
         raise UpdateError("The update channel file is unreadable")
     return data
 
@@ -1441,9 +1567,9 @@ def undo_install(root: Path, home: Path) -> dict[str, Any] | None:
 
 def engine_state(release: str) -> tuple[bool, bool]:
     """(the installer must handle the engine: a payload for ``release`` still waits to be
-    imported, or the engine doesn't hold every image this version pins; Foldmate's own engine
-    is installed here), read from the installer's engine folder (bot_shell/engine_offline.py).
-    A delta brings only the images that changed and counts on the others being here."""
+    imported, or the engine holds neither every image this version pins nor an earlier engine's
+    this version runs until its own are in (1.1.77, engine_update.py); Foldmate's own engine
+    is installed here), read from the installer's engine folder (bot_shell/engine_offline.py)."""
     try:
         from bot_shell import engine_offline, engine_payload_pins
 
@@ -1456,6 +1582,8 @@ def engine_state(release: str) -> tuple[bool, bool]:
             # Every role's pinned ID recorded, as engine_offline.Offline.current() (334r) and
             # the installer's Check: read it (the joint review of 334, client finding 2).
             pending = not (pinned and all(here.get(i.role) == i.id for i in pinned))
+            if pending:  # Its new images are still on their way: the next update's can come the same way.
+                pending = engine_offline.earlier() is None
         return pending, record is not None
     except Exception:
         return True, False  # Unknown: no small update, the installer decides.
@@ -1467,6 +1595,17 @@ def _engine_blocked() -> bool:
         from bot_shell import engine_offline
 
         return engine_offline.engine_blocked()
+    except Exception:
+        return False
+
+
+def _engine_itself() -> bool:
+    """Foldmate's own engine is the one in use here, and what its setup still lacks comes by itself (engine_fetch, 1.1.77):
+    no update has to be the full installer for it. Not with Docker Desktop, which only the installer's step replaces."""
+    try:
+        from bot_shell import container_engine, engine_payload_pins
+
+        return container_engine.chosen() == "foldmate" and bool(engine_payload_pins.PIECES)
     except Exception:
         return False
 
@@ -1500,7 +1639,7 @@ READY = "ready.json"  # A prepared small update, kept across a host restart (W55
 REASONS = (
     "relay",  # The Tor relay channel serves only the installer.
     "no_delta",  # No small update from the version this PC runs.
-    "engine_pending",  # The web engine's own files still wait for the installer.
+    "engine_pending",  # The engine's own files still wait for the installer (the page says only "the full update").
     "no_engine",  # No Foldmate engine here (Docker Desktop, or none).
     "small_failed",  # The small update couldn't be used.
 )
@@ -1520,6 +1659,7 @@ class Updater:
         setup: Path | None = None,
         engine: Callable[[str], tuple[bool, bool]] | None = None,
         blocked: Callable[[], bool] | None = None,
+        itself: Callable[[], bool] | None = None,
         staged_ok: Callable[[str], bool] | None = None,
         track: Callable[[], str] | None = None,
     ) -> None:
@@ -1535,6 +1675,7 @@ class Updater:
         # The installer said this PC can never have Foldmate's engine (review 391): this PC's own
         # record, unless a caller answers for the engine itself (a test's), then theirs.
         self.blocked = blocked or (_engine_blocked if engine is None else (lambda: False))
+        self.itself = itself or (_engine_itself if engine is None else (lambda: False))
         self.setup = setup or Path(sys.executable).with_name("LocalBotSetup.exe")
         self.delta: dict[str, Any] | None = None
         self.ready_delta: dict[str, Any] | None = None
@@ -1555,7 +1696,11 @@ class Updater:
         # "Restart when the work finishes" (updates_web's wait).
         self.installing: Any = None
         self.waiting = False
+        # 1.1.77: the last "Restart to update" that left this version running, read once at the start.
+        self.failed_install: dict[str, Any] | None = None
+        self.small_failed_for: str | None = None  # The version whose small update already failed at a restart.
         if packaged:
+            self._read_failed_install()
             self._tidy_installers()
             with contextlib.suppress(Exception):
                 self._restore_ready()
@@ -1582,13 +1727,57 @@ class Updater:
             if done or path.name.endswith(".part"):
                 path.unlink(missing_ok=True)
 
-    def view(self) -> dict[str, Any]:
-        last = self.home / "updates" / "last-result.json"
+    def _last_result(self) -> Any:
         try:
-            result = json.loads(last.read_text(encoding="utf-8"))
+            return json.loads((self.home / "updates" / "last-result.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            result = None
+            return None
+
+    def _read_failed_install(self) -> None:
+        """1.1.77: whether the last "Restart to update" failed, so this older version opened again. The page says it
+        once, and an offer whose small update failed takes the full installer (before, the same restart was offered
+        again without a word, every time). A person who kept working leaves no such record."""
+        result = self._last_result()
+        if not isinstance(result, dict):
+            return
+        version, how = result.get("version"), result.get("how")
+        try:
+            if version_key(version) <= version_key(self.current):
+                if version == self.current and result.get("ok") is not True:
+                    # The installer's record, closed by the version it installed: going back to an older one
+                    # later is then no failed update.
+                    with contextlib.suppress(OSError):
+                        _result(self.home, result | {"ok": True})
+                return
+        except UpdateError:
+            return
+        # The installer closes this host before it can say how it ended: its record stays open (ok None).
+        failed = (how == "delta" and result.get("ok") is False) or (how == "installer" and result.get("ok") is None)
+        if not failed:
+            return
+        from bot_shell.desktop_install import PASSING
+
+        # Something else was still running: the downloaded small update is as good as before, and the full installer
+        # (0.85 GB or more) would stop at the same thing.
+        if (how == "delta" and result.get("error") not in PASSING) or result.get("reason") == "small_failed":
+            self.small_failed_for = version
+        if result.get("ended") is None:
+            at = 0
+            with contextlib.suppress(OSError):
+                at = int((self.home / "updates" / "last-result.json").stat().st_mtime)
+            error = result.get("error")
+            self.failed_install = {
+                "version": version,
+                "how": how,
+                "error": error if isinstance(error, str) else None,
+                "at": at,
+            }
+
+    def view(self) -> dict[str, Any]:
+        result = self._last_result()
         shown = {"current": self.current} | self.state
+        if self.failed_install is not None:
+            shown["failed_install"] = self.failed_install
         if isinstance(result, dict):
             shown["last_install"] = {
                 key: result.get(key) for key in ("ok", "version", "error", "applied")
@@ -1641,7 +1830,21 @@ class Updater:
             shown["integrity"] = "damaged"
         return shown
 
-    async def check(self) -> dict[str, Any]:
+    def unwanted(self) -> bool:
+        """The offer is a beta and the person no longer receives beta updates."""
+        return (
+            self.manifest is not None
+            and self.manifest.get("channel") == "beta"
+            and self.track() != "beta"
+        )
+
+    async def check(self, *, background: bool = False) -> dict[str, Any]:
+        """background: the 12-hour check, which nobody asked for: when it can't reach the channel, an update already
+        on offer stays as it was (1.1.77)."""
+        if self.unwanted():
+            # 1.1.77: dropped before anything is read, so a check that then fails offers no beta either.
+            self._forget_offer()
+            self.state = {"state": "idle"}
         # The chosen delta changes only with the manifest: a failed re-check (offline at the
         # 12-hour check, lockdown) keeps both, so Download still gets the small update.
         try:
@@ -1659,7 +1862,7 @@ class Updater:
                 (self.ready_installer is not None and await asyncio.to_thread(self._installer_whole, self.ready_installer))
                 or (self.ready_delta is not None and await asyncio.to_thread(self.staged_ok, self.ready_delta["to"]))
             )
-            if kept:
+            if kept or (background and self.state.get("state") == "available"):
                 return self.view()
             self.state = {"state": "error", "error": str(error)}
             return self.view()
@@ -1753,7 +1956,7 @@ class Updater:
         channel can fetch one (straight from GitHub, or a release folder; never through the Tor
         relay, which serves only the installer's four file shapes). Else None: the installer,
         with why (REASONS)."""
-        if self.small_failed:
+        if self.small_failed or (self.small_failed_for is not None and manifest["version"] == self.small_failed_for):
             return None, "small_failed"
         if not self.packaged:
             return None, None
@@ -1766,6 +1969,11 @@ class Updater:
         if entry is None:
             return None, "no_delta"
         pending, installed = self.engine(self.current)
+        if not installed and self.itself():
+            # Its engine isn't finished, was cut off, or can't be on this PC: it goes on by itself in the new version too.
+            # The folder its setup keeps its files in looked like the installer's waiting payload, and every update would
+            # have been the full one here (found walking 1.1.76 to 1.1.78, 2026-12-24).
+            return entry | {"images": []}, None
         if pending:
             # This release's own web payload still waits: the installer handles both.
             return None, "engine_pending"
@@ -1830,6 +2038,10 @@ class Updater:
             or self.state.get("state") not in {"available", "error"}
         ):
             raise UpdateError("No update is available to download")
+        if self.unwanted():  # Beta updates were turned off since it was offered (1.1.77).
+            self._forget_offer()
+            self.state = {"state": "idle"}
+            raise UpdateError("No update is available to download")
         channel = load_channel(self.root)
         if channel is None:
             raise UpdateError("Updates aren't set up for this build")
@@ -1865,6 +2077,9 @@ class Updater:
         fetched: list[Path] = []  # Complete files, removed again if anything fails.
         partial = pieces[0][1].with_name(pieces[0][1].name + ".part")
         streaming: asyncio.Future[None] | None = None
+        # The sheet's progress: the bytes the transport has written, of the signed size (325). Said from the
+        # start (1.1.77), so a read or a check during the installer's own check below finds a download.
+        state = self.state = {"state": "downloading", "received": 0, "total": total}
         try:
             if self.packaged and delta is None:
                 # 1.1.34 (the owner "downloaded the update a few times"): the installer already here and whole is the
@@ -1890,8 +2105,6 @@ class Updater:
                         # Said before 0.85 GB is fetched, not after (a small update says its own, DeltaNoRoom).
                         self.state = {"state": "error", "error": NO_ROOM}
                         return self.view()
-            # The sheet's progress: the bytes the transport has written, of the signed size (325).
-            state = self.state = {"state": "downloading", "received": 0, "total": total}
             offset = 0
             for item, target in pieces:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -2089,6 +2302,14 @@ class Updater:
             self._forget_ready()
             return
         manifest, raw, signature, entry = found
+        if manifest["version"] == self.small_failed_for:
+            # 1.1.77: the restart into it failed: the full installer is offered instead, not the same restart again.
+            self._forget_ready()
+            if manifest["installer"] is not None:
+                self.manifest, self.signed = manifest, (raw, signature)
+                self.reason, self.small_failed = "small_failed", True
+                self.state = {"state": "available"}
+            return
         self.manifest, self.signed, self.delta = manifest, (raw, signature), entry
         self.reason = None
         self.ready_delta = {"to": entry["to"], "version": manifest["version"]}
@@ -2117,12 +2338,14 @@ class Updater:
             raise UpdateError("No update is ready to install")
         path = self.home / "updates" / installer["name"]
         try:
-            if path.is_symlink() or sha256_of(path) != installer["sha256"]:
-                raise UpdateError("The downloaded installer changed; download the update again")
+            whole = not path.is_symlink() and sha256_of(path) == installer["sha256"]
+            gone = None if whole else "The downloaded installer changed; download the update again"
         except OSError:
-            raise UpdateError(
-                "The downloaded installer is missing; download the update again"
-            ) from None
+            gone = "The downloaded installer is missing; download the update again"
+        if gone is not None:
+            # 1.1.77: no longer ready, so the sheet offers Download again (as for a small update above).
+            self.state, self.ready_installer = {"state": "available", "checked": time.time()}, None
+            raise UpdateError(gone)
         try:
             process = spawn(
                 [str(path), *INSTALLER_ARGS],
@@ -2208,6 +2431,12 @@ class Updater:
         with contextlib.suppress(Exception):  # Whatever happened to it, Foldmate still runs.
             process.wait()
         if self.installing is process:
+            # 1.1.77: this host outlived its installer and the page says so (the note below): the next start doesn't
+            # say it again. Written first: "ready" follows the end of the installing at once.
+            with contextlib.suppress(Exception):
+                result = self._last_result()
+                if isinstance(result, dict) and result.get("how") == "installer" and result.get("ok") is None:
+                    _result(self.home, result | {"ended": time.time()})
             self.installing = None
         if self.state.get("state") == "restarting":
             self.state = {

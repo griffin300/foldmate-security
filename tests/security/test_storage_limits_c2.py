@@ -33,10 +33,11 @@ def test_screenshots_keep_their_quota_and_each_file_its_own_limits():
     assert image_artifacts.UPLOAD_IMAGE_BYTES == 32 * 1024 * 1024
     assert image_artifacts.UPLOAD_SIDE == 4096
     assert image_artifacts.MAX_MESSAGE_IMAGES == 16
-    assert documents.MAX_UPLOAD == 16 * 1024 * 1024 and documents.MAX_TEXT_UPLOAD == 4 * 1024 * 1024
-    assert (documents.MAX_XML, documents.MAX_RATIO, documents.MAX_PAGES) == (64 * 1024 * 1024, 250, 1000)
-    assert documents.PDF_MEMORY == 1024 * 1024 * 1024 and documents.PARSE_SECONDS == 20.0
-    assert documents.MAX_PENDING_PER_DEVICE == 10  # A paired phone's unsent documents.
+    # The owner, 2026-12-22 (few safeguards): sized for ordinary files, bounded only against a file built to run away.
+    assert documents.MAX_UPLOAD == 200 * 1024 * 1024 and documents.MAX_TEXT_UPLOAD == 64 * 1024 * 1024
+    assert (documents.MAX_XML, documents.MAX_PAGES) == (256 * 1024 * 1024, 9999)
+    assert documents.PDF_MEMORY == 1024 * 1024 * 1024 and documents.PARSE_SECONDS == 120.0
+    assert documents.MAX_PENDING_PER_DEVICE == 40  # A paired phone's unsent documents.
     for gone in ("MAX_UPLOADS", "UPLOAD_BYTES", "MAX_TOTAL"):
         assert not hasattr(image_artifacts, gone)
     assert not hasattr(documents, "MAX_TOTAL")

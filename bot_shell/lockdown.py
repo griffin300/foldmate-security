@@ -5,8 +5,9 @@ While it's on, Foldmate opens no connection off this PC. Web research, the priva
 downloads (models, engines, packages, Tor), online connectors, cloud models, update checks and
 opening links in the browser are refused with one plain message each, and never done another way.
 PC commands and desktop control are paused: they act as the person, so a command or a click
-could reach the network (the user's choice). Chat with the local model, OpenCode and MCP programs
-in their network-off containers, and the loopback-only developer API keep working. A Code-tab
+could reach the network (the user's choice). So are OpenCode and MCP programs that run on Windows as the
+person. Chat with the local model, OpenCode and MCP programs in network-off containers, and the
+loopback-only developer API keep working. A Code-tab
 project linked to a cloud model pauses (code_cloud.py): its OpenCode tasks are refused before they
 start, and its gateway route refuses anything that would reach the provider.
 

@@ -47,6 +47,24 @@ SYMBOLS = {
     "₺": "TRY",
     "$": "USD",
 }
+# The letters before a "$" that name whose dollar, peso or real it is. A code does too ("CAD$42"). One or two others are
+# a country no Wallet reads ("J$"); three others are a word the page set against the sign ("PAY$42.00").
+DOLLAR_PREFIXES = {
+    "US": "USD", "C": "CAD", "CA": "CAD", "CAN": "CAD", "A": "AUD", "AU": "AUD", "AUS": "AUD", "NZ": "NZD", "HK": "HKD",
+    "S": "SGD", "SG": "SGD", "MX": "MXN", "MEX": "MXN", "R": "BRL", "NT": "TWD",
+}  # fmt: skip
+OTHER_DOLLARS = frozenset(
+    {
+        "ARS", "BBD", "BMD", "BND", "BSD", "BZD", "CLP", "COP", "CUP", "DOP", "FJD", "GYD", "JMD", "KYD", "LRD", "MOP",
+        "NAD", "NIO", "SBD", "SRD", "TTD", "UYU", "XCD",
+    }
+)  # fmt: skip
+# A bare sign several currencies share. One of these Wallets may take it as its own currency, only while the page names
+# no other of them, and the person always sees that purchase's card (Offer.assumed). A USD Wallet's "$" is simply USD.
+SHARED_SIGNS = {
+    "$": frozenset({"USD", "CAD", "AUD", "NZD", "HKD", "SGD", "MXN", "TWD"}),
+    "kr": frozenset({"SEK", "NOK", "DKK"}),
+}
 CODES = frozenset(
     {
         "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "SEK", "NOK", "DKK", "PLN", "CZK",
@@ -88,7 +106,7 @@ OVER_PER = "Over your per-purchase limit ({limit}). Nothing was pressed."
 OVER_DAY = "This would pass your day limit ({limit}). Nothing was pressed."
 OVER_MONTH = "This would pass your month limit ({limit}). Nothing was pressed."
 DENIED_RECENTLY = (
-    "You said no to a purchase here a moment ago. Nothing was pressed; ask again in ten minutes."
+    "The person said no to this purchase a moment ago. Nothing was pressed; once they write again, it can be asked again."
 )
 WAITING = "A purchase is already waiting for your answer. Nothing was pressed."
 AMOUNT_UNKNOWN_OFF = (
@@ -114,18 +132,29 @@ UNTICK_REFUSED = (
 SAVE_OFF = "That box saves your details, so Foldmate won't tick it. Nothing was clicked."
 PRESS_LABEL = "Purchases within your limits"  # The chat's note for a purchase that asks no card.
 
+_SIGN = r"(?<![A-Za-z])[A-Z]{1,3}\$|[€$£¥₩₹₽₺]|(?<![^\W\d_])[Kk][Rr]\b\.?"
+# A space joins only a group of three digits, before any decimals: "1 234,50" is one number, "42.00 2 items" two.
+_NUM = r"\d+(?:[ \u00a0\u202f'.,]\d{3}(?!\d))*(?:[.,]\d+)*"
+# A code, a sign, the number, a sign, a code: any of them may be missing.
 _AMOUNT = re.compile(
-    r"(?:(?P<pre>[A-Z]{3}|[€$£¥₩₹₽₺])\s?)?"
-    r"(?P<num>\d+(?:[ \u00a0\u202f'.,]\d+)*)"
-    r"(?:\s?(?P<post>[A-Z]{3}|[€$£¥₩₹₽₺]))?"
+    rf"(?P<before>(?:(?P<pre>(?<![A-Za-z])[A-Z]{{3}})(?!\$)\s?)?(?:(?P<sign>{_SIGN})\s?)?)"
+    rf"(?P<num>{_NUM})"
+    rf"(?P<after>(?:\s?(?P<sign2>{_SIGN}))?(?:\s?(?P<post>[A-Z]{{3}})(?![A-Za-z]))?)"
 )
+# The number right behind an amount, and what is written after that one.
+_NEXT = re.compile(
+    rf"(?P<gap>\s?)(?P<num>{_NUM})(?:\s?(?P<sign2>{_SIGN}))?(?:\s?(?P<post>[A-Z]{{3}})(?![A-Za-z]))?"
+)
+_DECIMALS = re.compile(r".*[.,]\d{1,2}", re.S)
+_NAMED = re.compile(r"(?<![A-Za-z])(?:(?P<prefix>[A-Z]{1,3})\$|(?P<code>[A-Z]{3})(?![A-Za-z]))")
 _PLAIN = re.compile(r"\s*(?P<num>\d+(?:[ \u00a0\u202f'.,]\d+)*)\s*")
 
 
 def _minor(number: str, currency: str) -> int | None:
     """A written number in minor units (hundredths of the unit, as the Wallet stores every amount).
     "1.234,56" and "1,234.56" are 123456; "1,234" is 123400 yen, which has no decimal part.
-    A decimal part is one or two digits; thousands groups are three digits after the first."""
+    A decimal part is one or two digits; thousands groups are three digits after the first, and for
+    rupees also two (1,23,456)."""
     text = re.sub(r"[ \u00a0\u202f']", "", number)
     if not re.fullmatch(r"\d+(?:[.,]\d+)*", text):
         return None
@@ -137,7 +166,9 @@ def _minor(number: str, currency: str) -> int | None:
     if len(groups) > 1 and (
         not 1 <= len(groups[0]) <= 3 or any(len(group) != 3 for group in groups[1:])
     ):
-        return None
+        sizes = [len(group) for group in groups]
+        if currency != "INR" or sizes[0] > 2 or sizes[-1] != 3 or any(size != 2 for size in sizes[1:-1]):
+            return None
     digits = "".join(groups)
     if currency in ZERO_DECIMALS:
         if decimal.strip("0"):
@@ -148,23 +179,70 @@ def _minor(number: str, currency: str) -> int | None:
     return minor if 1 <= minor <= MAX_MINOR else None
 
 
-def amounts_in(text: Any) -> list[tuple[int, str]]:
-    """Every amount in a text that carries a currency symbol or code: (minor units, currency).
-    A number with no currency is not an amount."""
-    if not isinstance(text, str):
-        return []
+def _sign_currency(sign: str | None) -> str | None:
+    """A sign's currency; the bare "$" and "kr" stay as they are, and an unknown dollar ("J$") is "?"."""
+    if not sign:
+        return None
+    if sign == "$":
+        return sign
+    if sign.endswith("$"):
+        letters = sign[:-1]
+        if letters in CODES or letters in OTHER_DOLLARS:
+            return letters
+        return DOLLAR_PREFIXES.get(letters, "?" if len(letters) < 3 else "$")
+    return SYMBOLS.get(sign, "kr")
+
+
+def _currency_of(match: re.Match[str], *, after: bool) -> str | None:
+    """The currency written with a number: a code wins over a sign ("$42.00 CAD" is Canadian), and
+    two codes that differ name none."""
+    names = [match.group("pre"), match.group("post") if after else None]
+    codes = {name for name in names if name in CODES}
+    if codes:
+        return codes.pop() if len(codes) == 1 else "?"
+    return _sign_currency(match.group("sign")) or (
+        _sign_currency(match.group("sign2")) if after else None
+    )
+
+
+def _whose(match: re.Match[str]) -> tuple[bool, bool]:
+    """Whether the sign or code after a number is that number's, and whether it is the next one's: "2 $42.00" is
+    two of something for $42.00. Where the text doesn't tell, it is both, so there are two amounts and none is read."""
+    behind = _NEXT.match(match.string, match.end()) if match.group("after") else None
+    if behind is None:
+        return True, False
+    first, second = (bool(_DECIMALS.fullmatch(each.group("num"))) for each in (match, behind))
+    if match.group("before"):  # "$10 $20" and "USD 10 USD 20"; but "$42.00 USD 3 items".
+        own = match.group("sign") and not match.group("pre") and not match.group("sign2") and first and not second
+        return bool(own), not own
+    if any(match.group(kind) and behind.group(kind) for kind in ("sign2", "post")):
+        return True, False  # "10 $ 20 $": each has its own behind it.
+    apart, gap = match.group("after")[0].isspace(), bool(behind.group("gap"))
+    if apart != gap:  # Written against one of the two: "2 $42.00", "42.00$ 2 items".
+        return gap, apart
+    return (first, second) if first != second else (True, True)  # "1 R$ 99,90", "42,00 € 2 items"; "499 kr 2 st".
+
+
+def _amounts(text: Any) -> list[tuple[int, str]]:
+    """Every amount with its currency; the bare signs several share stay "$" and "kr"."""
     found: list[tuple[int, str]] = []
-    for match in _AMOUNT.finditer(text):
-        code = match.group("pre") or match.group("post")
-        if not code:
-            continue
-        currency = SYMBOLS.get(code, code if code in CODES else None)
-        if currency is None:
+    at = 0
+    while isinstance(text, str) and (match := _AMOUNT.search(text, at)):
+        mine, next_ones = _whose(match)
+        at = match.end("num") if next_ones else match.end()
+        currency = _currency_of(match, after=mine)
+        if currency is None or currency == "?":
             continue
         minor = _minor(match.group("num"), currency)
         if minor is not None:
             found.append((minor, currency))
     return found
+
+
+def amounts_in(text: Any) -> list[tuple[int, str]]:
+    """Every amount in a text that carries a currency symbol or code: (minor units, currency).
+    A number with no currency is not an amount. A bare "$" is USD here; "kr" names no currency."""
+    return [(minor, SYMBOLS.get(code, code)) for minor, code in _amounts(text) if code != "kr"]
 
 
 def typed_amount(text: Any, currency: str) -> int:
@@ -208,20 +286,43 @@ def _centre(rect: Any) -> tuple[float, float] | None:
     return ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
 
 
+def _text_of(element: dict[str, Any]) -> str:
+    return " ".join(str(element.get(key) or "") for key in ("name", "value"))
+
+
 def _amount_of(element: dict[str, Any]) -> tuple[int, str] | None:
     """The one amount an element's text shows, or None (no amount, or more than one)."""
-    text = " ".join(str(element.get(key) or "") for key in ("name", "value"))
-    found = amounts_in(text)
+    found = _amounts(_text_of(element))
     return found[0] if len(found) == 1 else None
+
+
+def _names_another(elements: list[Any], sharing: frozenset[str], currency: str) -> bool:
+    """Whether the page names another currency of those sharing a sign ("USD", "US$" for a CAD Wallet)."""
+    for element in elements:
+        for match in _NAMED.finditer(_text_of(element)) if isinstance(element, dict) else ():
+            name = match.group("code") or DOLLAR_PREFIXES.get(match.group("prefix"), match.group("prefix"))
+            if name in sharing and name != currency:
+                return True
+    return False
 
 
 def read_amount(
     elements: Iterable[dict[str, Any]], press_rect: Any, currency: str
 ) -> tuple[int, str] | None:
+    """read_page_amount's amount and currency, without how the currency was read."""
+    found = read_page_amount(elements, press_rect, currency)
+    return None if found is None else found[:2]
+
+
+def read_page_amount(
+    elements: Iterable[dict[str, Any]], press_rect: Any, currency: str
+) -> tuple[int, str, bool] | None:
     """The amount of a press, from the page's elements as read now. A labelled Total wins; else
     the amounts within NEAR_PX of the pressed control (all of them, when there is no rectangle).
     Two different amounts in the chosen group, none at all, or a currency other than the
-    wallet's: no amount (None)."""
+    wallet's: no amount (None). The last part is True when the currency is assumed: the page shows
+    only a sign several currencies share (SHARED_SIGNS)."""
+    elements = list(elements)
     centre = _centre(press_rect)
     group: list[tuple[int, str, bool]] = []
     for element in elements:
@@ -247,7 +348,12 @@ def read_amount(
     if len(values) != 1:
         return None
     minor, code = values.pop()
-    return (minor, code) if code == currency else None
+    sharing = SHARED_SIGNS.get(code)
+    if sharing is None or (code == "$" and currency == "USD"):
+        return (minor, currency, False) if SYMBOLS.get(code, code) == currency else None
+    if currency not in sharing or _names_another(elements, sharing, currency):
+        return None
+    return (minor, currency, True)
 
 
 def same_target(elements: Iterable[dict[str, Any]], role: Any, name: Any, rect: Any) -> dict | None:
@@ -321,6 +427,7 @@ class Offer:
     # The site the card was filled on, when the window showed another one (another tab) at the
     # press: the arm stays, and the press asks in every mode. Empty for a press on that site.
     armed_host: str = ""
+    assumed: bool = False  # The page shows only a sign several currencies share (SHARED_SIGNS): always a card.
 
 
 class _RealClock:

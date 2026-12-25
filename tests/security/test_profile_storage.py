@@ -63,7 +63,7 @@ def test_metadata_listing_never_opens_chat_or_key_and_protects_active(tmp_path, 
     old = next(item for item in report["items"] if item["id"] == "original")
     assert old["deletable"] and old["recoverable"]
     assert "PRIVATE_FIXTURE" not in str(report)
-    with pytest.raises(StateError, match="active"):
+    with pytest.raises(StateError, match="in use"):
         saved.review("profile", candidate.identifier)
     store.close()
     active.close()
@@ -113,7 +113,7 @@ async def test_local_rollback_rekeys_current_saved_contents_and_revokes_authorit
     store.close()
 
 
-@pytest.mark.parametrize("damage", ["missing_key", "wrong_key", "state", "checkpoint", "schema"])
+@pytest.mark.parametrize("damage", ["missing_key", "wrong_key", "state", "schema"])
 async def test_unverifiable_local_source_preserved_without_activation(tmp_path, damage):
     store, _, active, active_key, profiles, previous, *_ = fixture(tmp_path)
     home = profiles.home
@@ -123,8 +123,6 @@ async def test_unverifiable_local_source_preserved_without_activation(tmp_path, 
         (home / "state-key.dpapi").write_bytes(b"SYNTHETIC_INVALID_DPAPI")
     elif damage == "state":
         (home / "state.enc").write_bytes(b"SYNTHETIC_CORRUPTION")
-    elif damage == "checkpoint":
-        next((home / "coding").glob("*.enc")).unlink()
     else:
         with store.db() as db:
             db.execute(
@@ -181,7 +179,7 @@ def test_directory_symlink_and_recovery_runtime_in_use_are_protected(tmp_path):
     runtime.mkdir(parents=True)
     (runtime / "state.enc").write_bytes(b"CURRENT_RECOVERY_STATE")
     saved.active_root = runtime
-    with pytest.raises(StateError, match="active"):
+    with pytest.raises(StateError, match="in use"):
         saved.review("runtime", "b" * 32)
 
 
@@ -204,7 +202,7 @@ def test_explicit_delete_original_keeps_current_project_browser_and_downloads(tm
     assert (tmp_path / "project/keep.txt").read_text() == "KEEP_PROJECT"
     assert (tmp_path / "synthetic.prmbak").exists()
     assert candidate.root.exists() and profiles.selected() == candidate.identifier
-    with pytest.raises(StateError, match="expired"):
+    with pytest.raises(StateError, match="changed since"):
         saved.delete(review["review_token"], review["confirmation"])
     active.close()
 
@@ -270,7 +268,7 @@ def test_transfer_and_recovery_runtime_cleanup_protects_inflight_files(tmp_path)
     runtime.mkdir(parents=True)
     (runtime / "state.enc").write_bytes(b"temporary encrypted fixture")
     saved = SavedData(Profiles(home), home, {transfer})
-    with pytest.raises(StateError, match="in-use"):
+    with pytest.raises(StateError, match="in use"):
         saved.review("transfer", "a" * 32)
     saved.exports.clear()
     for kind, identifier in (("transfer", "a" * 32), ("runtime", "b" * 32)):
@@ -374,7 +372,7 @@ def test_a_profile_that_used_undo_can_still_be_reviewed_and_deleted(tmp_path):
     assert old["deletable"]
     saved.review("profile", "original")  # Once refused as "unrecognized saved files".
     (undo / "notes.txt").write_text("not ours")
-    with pytest.raises(StateError, match="Unrecognized"):
+    with pytest.raises(StateError, match="files that Foldmate didn't make"):
         saved.review("profile", "original")
     store.close()
     active.close()

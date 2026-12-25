@@ -31,9 +31,10 @@ NONE_HERE = (
     "or ask them to save a login for this site in the Wallet."
 )
 SEVERAL = (
-    "Several Wallet logins are saved for {host}; nothing was filled. Say which with the value \"{field} <handle>\" "
-    "(wallet_list shows the handles)."
+    "Several Wallet logins are saved for {host}; nothing was filled. Say which with the value \"{field} <handle>\": "
+    "{logins}."
 )
+SEVERAL_SHOWN = 8  # At most this many of them are named (each its handle and its masked label).
 UNBOUND = "That Wallet login isn't saved for {host}; nothing was filled."
 NOT_LOGIN = "That Wallet item isn't a login; nothing was filled."
 BAD_VALUE = "A Wallet fill names its field: username, password or totp_code (optionally followed by a handle)."
@@ -72,7 +73,7 @@ def login_for(wallet: Any, host: str, field: str, handle: str | None) -> str:
                 raise StateError(UNBOUND.format(host=host))
             return handle
         found = [
-            row["handle"]
+            row
             for row in wallet.list_items(all_items=True)
             if row.get("kind") == "login" and wallet_site.bound_to(host, row.get("bound_sites") or [])
         ]
@@ -81,8 +82,10 @@ def login_for(wallet: Any, host: str, field: str, handle: str | None) -> str:
     if not found:
         raise StateError(NONE_HERE.format(host=host))
     if len(found) > 1:
-        raise StateError(SEVERAL.format(host=host, field=field))
-    return found[0]
+        # Named here: wallet_list only knows the page on the PC's screen, not the one in this browser.
+        logins = ", ".join(f"{row['handle']} ({row.get('label') or 'no name'})" for row in found[:SEVERAL_SHOWN])
+        raise StateError(SEVERAL.format(host=host, field=field, logins=logins))
+    return found[0]["handle"]
 
 
 def secret(wallet: Any, intent: dict[str, Any]) -> tuple[str, str, str, str]:

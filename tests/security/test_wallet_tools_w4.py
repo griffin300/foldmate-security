@@ -48,7 +48,6 @@ CARD_SPACED = "4242 4242 4242 4242"
 CARD_DASHED = "4242-4242-4242-4242"
 LOCKED_TEXT = "Unlock the Wallet first."
 PICK_TEXT = "Pick the field this is for, or fill it yourself."
-PAUSED_TEXT = "The Wallet is unlocked, so PC commands and unsandboxed OpenCode are paused."
 DESIGN_FIELDS = [
     "username",
     "password",
@@ -816,8 +815,20 @@ class RunningPowerShell:
         self.job_ends_it = job_ends_it
         self.gate = asyncio.Event()
         self.returncode: int | None = None
-        self.stdout = self
-        self.reads = 0
+        self.stdout = self.stdin = self
+        self.reads, self.data = 0, b""
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
 
     async def read(self, size: int) -> bytes:
         self.reads += 1
@@ -831,17 +842,18 @@ class RunningPowerShell:
 
 def fake_powershell(monkeypatch, job_ends_it: bool):
     """Stands in for the Windows job and the PowerShell spawn: (processes, jobs, started)."""
-    from bot_shell import command_jobs
+    from bot_shell import command_shell, windows_job
+    from tests.fixtures import pc_shell
 
     processes, jobs, started = [], [], asyncio.Event()
 
     class Job:
-        def __init__(self) -> None:
+        def __init__(self, **limits) -> None:
             self.closed = 0
             jobs.append(self)
 
-        def wrap(self, argv):
-            return argv
+        def hold(self, process) -> None:
+            pass
 
         def close(self) -> None:
             self.closed += 1
@@ -855,7 +867,8 @@ def fake_powershell(monkeypatch, job_ends_it: bool):
         started.set()
         return process
 
-    monkeypatch.setattr(command_jobs, "WindowsJob", Job)
+    monkeypatch.setattr(windows_job, "WindowsJob", Job)
+    monkeypatch.setattr(command_shell, "Pipe", pc_shell.Pipe)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     return processes, jobs, started
 

@@ -15,17 +15,25 @@ from typing import TYPE_CHECKING, Any
 
 import uvicorn
 
+from bot_shell import lazy_routes  # noqa: F401  -- before the first FastAPI import below: see its docstring.
 from app.logging_config import configure_logging
 from bot_shell import (
     chat_web,
+    cloud_transport,
     container_engine,
     engine_automove,
     engine_idle,
     engine_offline,
     engine_service,
+    engine_update,
+    kept_copy,
     loopback_http,
+    model_feed,
     quit_signal,
+    research_route,
     state_folder,
+    steady_accept,
+    updates,
     web_stack,
     zen_list,
 )
@@ -49,13 +57,15 @@ from bot_shell.profiles import Profiles, safe_path
 from bot_shell.recovery import Recovery
 from bot_shell.remote_access import Gateway, RemoteStore
 from bot_shell.router import InferenceQueue
-from bot_shell import browser_native
+from bot_shell import browser_native, start_gc
 from bot_shell.secure_store import EncryptedStore, atomic_write, dpapi, local_key
 from bot_shell.startup import Startup
 from bot_shell.store import StateError
 from bot_shell.tray import SETUP, Tray, close_after_quit
+from bot_shell.version import RELEASE
 from bot_shell.web import PORT, create_app
-from local_llama.runtime import WORK, process_identity
+from local_llama import vc_runtime
+from local_llama.runtime import ROOT, WORK, process_identity
 
 if TYPE_CHECKING:
     from bot_shell.assist_shell import Attached
@@ -102,6 +112,9 @@ def serve(
     ``engine_fallback``: run() claimed this new profile for Foldmate's engine at this launch,
     so Docker Desktop is its fallback if that engine can't be set up (Startup.fall_back).
     """
+    # A crash of this host, or of anything it starts, leaves no file with its memory (local_llama/engine_dumps.py, 1.1.77).
+    vc_runtime.quiet_loader()
+    steady_accept.install()  # Before anything here listens (1.1.77).
     watchdog: threading.Timer | None = None
     assisted: Attached | None = None
     icon: Tray | None = None  # Set below; the watchdog may fire before it is.
@@ -178,22 +191,28 @@ def serve(
             pass
     startup = (
         Startup(
-            web_stack.root(),  # This checkout, or a packaged Foldmate's own stack folder.
+            # This checkout, or a packaged Foldmate's own stack folder: asked once (1.1.77), each time checks every file of it.
+            stack := web_stack.root(),
             models,
             lambda: chat_web.ui_preferences(store),
             coder=coding is not None,
-            engine=engine_service.EngineService(web_stack.root()) if engine == "foldmate" else None,
+            engine=engine_service.EngineService(stack) if engine == "foldmate" else None,
             # W624: the engine's last use across Quit (the launch rule, engine_idle).
-            last_use=(lambda: engine_idle.read_last_use(store)) if engine == "foldmate" else None,
-            remember_use=(
-                (lambda at: engine_idle.write_last_use(store, at)) if engine == "foldmate" else None
-            ),
+            # This and the memory below are read only with Foldmate's engine in use, which a move in this run turns on
+            # too (Startup.attach_engine).
+            last_use=lambda: engine_idle.read_last_use(store),
+            remember_use=lambda at: engine_idle.write_last_use(store, at),
             # Chunk three: the engine stops, unused, only when this PC is short of memory (engine_idle AUTO).
-            memory=engine_idle.pc_memory if engine == "foldmate" else None,
+            memory=engine_idle.pc_memory,
+            route=lambda: research_route.route_for(store, "search_web"),
+            over_tor=lambda: research_route.tor_chosen(store),
+            web_data=WORK,  # NATIVEWEB (1.1.77): web research as a program of this PC.
             # The installer's engine setup, finished here after its restart (batch 287).
             offline=engine_offline.Offline if engine == "foldmate" else None,
+            # The new images of an update the person took, after the app, in the background (1.1.77).
+            engine_updates=engine_update.EngineUpdate if engine == "foldmate" else None,
             fallback=(
-                (lambda code, words: engine_automove.fall_back(store, code, words))
+                (lambda code: engine_automove.fall_back(store, code))
                 if engine == "foldmate" and engine_fallback
                 else None
             ),
@@ -201,7 +220,13 @@ def serve(
         if models is not None and key_file is not None and not mac()
         else None
     )
+    research_route.changed = startup.tor_changed if startup is not None else None
     desktop = Desktop(store, images) if full and not mac() else None
+    if key_file is not None and not mac():
+        # The signed model list (1.1.77): only the installed host has one. Read in a thread beside the rest of the start; the
+        # app puts it into its tables before it answers anything (create_app's lifespan).
+        model_feed.FEED = model_feed.Feed(HOME, updates.load_channel_quietly(ROOT), RELEASE, work=WORK)
+        model_feed.FEED.begin()
     app = create_app(
         store,
         launch_key,
@@ -225,6 +250,9 @@ def serve(
         startup=startup,
         updates_home=HOME if key_file is not None and not mac() else None,  # Its own updates.
         first_run=key_file is not None,  # Ready by itself on a fresh profile (first_run.py).
+        strata_arrival=key_file is not None,  # Strata without a click (strata_arrival.py).
+        voices_arrive=key_file is not None,  # Foldmate's own voices, the same way (voice_default.py).
+        old_copies_go=key_file is not None,  # What 1.1.76 left on the drive goes, once (local_llama/old_chats.py).
         terms_gate=key_file is not None,  # The click-to-accept terms' first-launch sheet (terms.py).
         analysis=AnalysisTools() if full and coding is not None else None,
         sandbox=full,  # RUNCODE (1.1.59): Python in a sealed sandbox in Chat (code_run.py).
@@ -237,6 +265,9 @@ def serve(
         kv_disk=kv_disk,
         # The Code tab's model menu reads OpenCode Zen's current free models (the installed host).
         zen_reader=zen_list.read_free_ids if key_file is not None else None,
+        cloud_lists=key_file is not None,  # Imagine's cloud models read their public lists (the installed host only).
+        # What is known of new cloud models, once a day while a provider is set up (cloud_lists.py; the same host).
+        cloud_public=cloud_transport.read_public if key_file is not None else None,
         # 1.2: the window's own key for the person's browser (browser_native.py), kept beside the launch key.
         shell_key=browser_native.shell_key(key_file.parent, dpapi, atomic_write)
         if key_file is not None
@@ -265,12 +296,25 @@ def serve(
         home = launch_check.installed_home()
         if home is not None:
             launch_check.after_start(lambda: server.started, Path(sys.executable).parent, home)
+            # Its own old versions go in the background once this one has proven itself (1.1.77).
+            from bot_shell import imagine_mcp, version_tidy
+
+            version_tidy.begin(lambda: server.started, lambda: [entry["created"] for entry in imagine_mcp.clients_saved(store)])
+            # Its own sign-in entry, if on, follows an update to this version (sign_in_start).
+            from bot_shell import sign_in_start
+
+            with contextlib.suppress(OSError):
+                sign_in_start.refresh()
     icon = Tray.for_app(app) if tray else None
     if icon is not None:
         # QUITNOW (1.1.43): Quit closes the app windows and removes the tray icon at once (web.py quit_started);
         # the host finishes its stop steps without anything on screen, then exits as before.
         app.state.quit_now = lambda: threading.Thread(  # type: ignore[attr-defined]
             target=close_at_quit, args=(icon,), name="foldmate-quit-now", daemon=True
+        ).start()
+        # The installer's close, and "Restart to update": the windows, not the icon.
+        app.state.close_windows = lambda: threading.Thread(  # type: ignore[attr-defined]
+            target=close_at_quit, name="foldmate-close-windows", daemon=True
         ).start()
     if tray:
         notifications(app)
@@ -302,15 +346,16 @@ def serve(
             watchdog.cancel()
 
 
-def close_at_quit(icon: Tray, close: Callable[[str], int] | None = None) -> None:
+def close_at_quit(icon: Tray | None = None, close: Callable[[str], int] | None = None) -> None:
     """QUITNOW: the tray icon goes and Foldmate's app windows are asked to close (WM_CLOSE, as their own close
     button), the moment Quit begins. Nothing waits for the stop steps; nothing here can stop them."""
-    with contextlib.suppress(Exception):
-        icon.stop()
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception):  # First: the host waits a blink for the windows' last words (kept_drafts.py).
         from bot_shell.tray import close_app_windows, window_path
 
         (close or close_app_windows)(window_path())
+    if icon is not None:
+        with contextlib.suppress(Exception):
+            icon.stop()
 
 
 def overlay_then_exit(assisted: Attached | None, force_exit: Callable[[], None]) -> None:
@@ -367,17 +412,19 @@ def notifications(app: object) -> None:
     from bot_shell.tray import open_app_window
 
     def clicked(thread: str) -> None:
-        app.state.open_thread = thread  # type: ignore[attr-defined]
+        opens = getattr(app.state, "opens_for", None)  # type: ignore[attr-defined]
+        if opens is None or not opens(thread):  # 1.1.77: what is ready opens its own part (work_notice.py), else a chat.
+            app.state.open_thread = thread  # type: ignore[attr-defined]
         threading.Thread(target=open_app_window, daemon=True).start()
 
     with contextlib.suppress(OSError, ImportError):  # The page then uses the browser's own.
         app.state.toasts = toast.Toasts(clicked)  # type: ignore[attr-defined]
 
 
-def restrict_directory(directory: Path) -> None:
+def restrict_directory(directory: Path) -> bool:
     """Protect this application's NEW state directory, never alter parent ACLs
     (bot_shell/state_folder.py; this host's platform and owner)."""
-    state_folder.restrict(directory, mac=mac(), owner=OWNER)
+    return state_folder.restrict(directory, mac=mac(), owner=OWNER, host=True)
 
 
 def lock_lease(lease: Any) -> None:
@@ -406,11 +453,12 @@ def unlock_lease(lease: Any) -> None:
 def open_profile(home: Path) -> tuple[EncryptedStore, bytes, bool]:
     """Keep unreadable originals untouched; expose only recovery from a fresh host."""
     try:
+        Profiles(home).mend()
         root = Profiles(home).active_directory()
         safe_path(root, "state-key.dpapi")
         safe_path(root, "state.enc")
         key = local_key(root)
-        return EncryptedStore(root / "state.enc", key), key, False
+        return kept_copy.open_or_kept(root / "state.enc", key), key, False
     except (StateError, OSError, sqlite3.Error):
         # A nonpersistent random key protects this empty recovery UI's incidental
         # host state. It is never offered as a new conversation profile.
@@ -420,17 +468,29 @@ def open_profile(home: Path) -> tuple[EncryptedStore, bytes, bool]:
 
 
 def run() -> None:
+    start_gc.hold()  # Already held, from before the imports, in the packaged host (desktop_entry).
+    try:
+        run_host()
+    finally:
+        start_gc.release()  # The lifespan did once the server was up; this is for a start that never got there.
+
+
+def run_host() -> None:
     configure_logging("WARNING")
-    restrict_directory(HOME)
+    owed = restrict_directory(HOME)
     with (HOME / "instance.lock").open("a+b") as lease:
         if lease.tell() == 0:
             lease.write(b"0")
             lease.flush()
         lease.seek(0)
         lock_lease(lease)
+        if owed:
+            state_folder.repair_later(HOME)  # Its permissions were right; the files inside get their pass in a moment.
         try:
             fresh = not engine_offline.profile_exists(HOME)
             store, key, recovery_only = open_profile(HOME)
+            fresh = fresh and store.opened_from_copy is None
+            keeper = None if recovery_only else kept_copy.Keeper(store)
             claimed = False
             if not recovery_only and not mac():
                 # Everyone on Foldmate's engine (0.5): a profile made now, or one on a PC without
@@ -445,6 +505,8 @@ def run() -> None:
             atomic_write(HOME / "launch-key.dpapi", dpapi(launch_key.encode()))
             identity = process_identity(os.getpid())
             atomic_write(HOME / "process.json", json.dumps(identity).encode())
+            if keeper is not None:
+                keeper.start()
             try:
                 serve(
                     store,
@@ -463,7 +525,7 @@ def run() -> None:
                     engine_fallback=fresh and claimed,
                 )
             finally:
-                store.close()
+                kept_copy.close(store, keeper)
                 if recovery_only:
                     safe_path(store.path.parent, "state.enc").unlink(missing_ok=True)
                     store.path.parent.rmdir()

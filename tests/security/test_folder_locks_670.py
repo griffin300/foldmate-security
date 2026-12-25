@@ -116,7 +116,7 @@ def test_a_chat_in_a_closed_folder_is_refused_on_every_route_like_a_locked_chat(
     with TestClient(app, base_url=ORIGIN) as client:
         headers = unlock(client)
         no_password = client.post(f"/api/folders/{work}/lock", json={}, headers=headers)
-        assert no_password.status_code == 409 and "lock password first" in no_password.text
+        assert no_password.status_code == 409 and "Set a password for your chats first" in no_password.text
         client.post("/api/locks/password", json={"password": PASSWORD}, headers=headers)
         locked = client.post(f"/api/folders/{work}/lock", json={}, headers=headers)
         assert (
@@ -148,7 +148,7 @@ def test_a_chat_in_a_closed_folder_is_refused_on_every_route_like_a_locked_chat(
         assert thread not in [item["thread"] for item in found]
         assert CANARY not in client.get("/api/chats/export.zip", headers=headers).text
         assert client.post("/api/chats/export/count", json={}, headers=headers).json() == {
-            "chats": 1
+            "chats": 1, "locked": 1
         }
         moved = client.post(
             "/api/folders/assign", json={"threads": [thread], "folder": None}, headers=headers
@@ -299,14 +299,14 @@ def test_remove_password_takes_the_folder_locks_off(tmp_path):
     assert locks.locked(store, thread)
     locks.remove_password(store, PASSWORD)
     assert not locks.locked(store, thread) and not locks.closed(store, thread)
-    with pytest.raises(StateError, match="lock password first"):
+    with pytest.raises(StateError, match="Set a password for your chats first"):
         locks.lock_folder(store, work)
 
 
 def test_a_folder_lock_needs_a_password_and_a_real_folder(tmp_path):
     store, _desktop, _manager, _app = host_setup(tmp_path)
     work = folders.create(store, "chat", "Work")["id"]
-    with pytest.raises(StateError, match="lock password first"):
+    with pytest.raises(StateError, match="Set a password for your chats first"):
         locks.lock_folder(store, work)
     locks.set_password(store, PASSWORD)
     with pytest.raises(StateError, match="no longer exists"):

@@ -16,7 +16,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from bot_shell import approval_modes, desktop_service
 from bot_shell.desktop_service import (
-    CLOSING_KEYS,
     KEY_ROUTE_COMBO,
     KEY_ROUTE_SCROLL,
     KEY_ROUTE_SLIDER,
@@ -206,7 +205,7 @@ def test_a_route_needs_its_pattern_gap():
 
 
 def test_no_route_names_a_send_close_or_delete_key():
-    forbidden = {key.lower() for key in CLOSING_KEYS} | {"ctrl+enter", "alt+s", "delete"}
+    forbidden = {"alt+f4", "ctrl+w", "ctrl+shift+w", "ctrl+f4", "ctrl+enter", "alt+s", "delete"}
     for route in ROUTES:
         text = route.lower()
         assert not any(key in text for key in forbidden), route

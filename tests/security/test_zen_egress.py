@@ -809,9 +809,21 @@ PINNED = {
     # NPREFIX (1.1.71): six -N/-Na/-Nam Stop-Process denies; without them, KNOWHOW's digests come out again.
     # MINED (1.1.71): the coder-rule sentences from tonight's session mining; without them, NPREFIX's digests come out.
     # KILLNET2 (1.1.72): fourteen more kill-by-name denies (.NET, spps, Get-Process | taskkill); without them, MINED's.
-    "plain": "8abf7e59ddf223a01b78bf4e3d0b85d5708a9725fdd2ac3e13b4ad8517403071",
-    "context_agents": "942c0c7d8c6b6f7a09ba9bf14235d34f7c11b9fa5de3b3ac656c3c62c6f4e548",
-    "analysis_office_route": "175e85e6db224e0a353d40f3a8b68c03c08bac3089c462d8dea6abe9a6ef51fb",
+    # CODESTOP (1.1.77): the HIDES shell denies (character codes, encoded and decoded commands, node -e / python -c
+    # launches); with HIDES empty, KILLNET2's digests come out again (8abf7e59, 942c0c7d, 175e85e6).
+    # CODERRULES and CODETODO (1.1.77): the agent's text as `system`, rewritten, and experimental.todo; with the old
+    # `prompt` back and no `experimental`, CODESTOP's come out again (3ac1a934, 7a4b8088, d67dae15).
+    # OC267 (1.1.77): re-pinned for one change only, experimental.subagent_depth 1; without it, CODERRULES's come out again
+    # (c452a398, d8fa6222, 81476ea9).
+    # FEWSAFEGUARDS (b2bae9e35, 1.1.77; the owner, 2026-12-22): compared whole on 2026-12-24 with the profile before it. Gone: the
+    # 116 denies (stopping programs by name, HIDES, secret files' names, .git), the git push and gh policies; and two of the agent's
+    # sentences: secrets aren't mentioned, and it commits, pushes or publishes when the person asks. Nothing was added. A Zen
+    # profile still asks before a secret file is read, and has no grep (test_code_secret_commands_1177.py).
+    # One reply's room (cc023d9dc, 1.1.77): compared whole on 2026-12-24. Only compaction.buffer and compaction.keep are new, and
+    # only for a small context; the two other digests are as they were.
+    "plain": "d874ae308b3270fc2bc78c7ed76b2a3463b9f6b4ac6ebb6c44f5170f61fa9ebc",
+    "context_agents": "e0a38c689a0045b79fd5fcb7ed657bbee65bc3e6ab130a7eec37d5b9566df66c",
+    "analysis_office_route": "a9dd4752d76064119622e6ebe628a3a170f3f480bb6296a74ebbf18ca85d5a5a",
 }
 
 

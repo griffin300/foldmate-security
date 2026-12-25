@@ -34,7 +34,7 @@ PERSONA = "MARKER-PERSONA-PC1168 A calm helper."
 CHAT_TITLE = "MARKER-CHAT-PC1168"
 PICTURE = b"\x89PNG\r\n\x1a\n" + b"MARKER-PICTURE-PC1168" + b"\x00" * 32
 MARKERS = [NAME.encode(), PERSONA.encode(), CHAT_TITLE.encode(), b"MARKER-PICTURE-PC1168"]
-SAID = "This chat is locked. Type the lock password to open it on this phone."
+SAID = "This chat is locked. Type the password for your chats to open it on this phone."
 
 
 class Clock:

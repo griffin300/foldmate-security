@@ -192,7 +192,7 @@ def fresh(tmp_path):
 def test_lock_needs_the_password_and_unlock_and_remove_need_it_too(fresh):
     store, client, headers, bot = fresh["store"], fresh["client"], fresh["headers"], fresh["bot"]
     refused = client.post(f"/api/characters/{bot}/lock", json={}, headers=headers)
-    assert refused.status_code == 409 and "Set a lock password first" in refused.text
+    assert refused.status_code == 409 and "Set a password for your chats first" in refused.text
     locks.set_password(store, PASSWORD)
     assert client.post(f"/api/characters/{bot}/lock", json={}, headers=headers).status_code == 200
     listed = client.get("/api/characters", headers=headers).text
@@ -550,8 +550,8 @@ def test_the_persons_own_content_with_the_companions_words_comes_back_unchanged(
     assert NAME not in client.get("/api/characters", headers=headers).text  # Its own row is still blanked.
 
 
-def test_a_notification_never_names_a_closed_companions_chat(fresh):
-    """Review C3-6: /api/attention puts no title of a closed locked chat (a closed companion's) in a Windows
+def test_a_notification_never_names_a_locked_companions_chat(fresh):
+    """Review C3-6: /api/attention puts no title of a locked chat (a locked companion's) in a Windows
     notification: "Foldmate", as with names off."""
     from tests.security.test_native_notifications import FakeToasts
 
@@ -563,7 +563,12 @@ def test_a_notification_never_names_a_closed_companions_chat(fresh):
     shown = client.post("/api/attention", json={"thread": thread, "kind": "reply"}, headers=headers)
     assert shown.status_code == 200 and shown.json() == {"shown": True}
     assert fake.shown == [("reply", None, thread, "en")]  # No title.
-    app.state.locks.open_character(bot, PASSWORD)  # Control: open, its title is named as before.
+    # 1.1.77: nor while it is open (it was named then). Windows keeps the text for an hour, so the title was still to be
+    # read there after the companion had closed again.
+    app.state.locks.open_character(bot, PASSWORD)
+    client.post("/api/attention", json={"thread": thread, "kind": "reply"}, headers=headers)
+    assert fake.shown == [("reply", None, thread, "en")] * 2
+    locks.unlock_character(store, bot)  # Control: with no lock, its title is named as before.
     client.post("/api/attention", json={"thread": thread, "kind": "reply"}, headers=headers)
     assert fake.shown[-1] == ("reply", CHAT_TITLE, thread, "en")
 

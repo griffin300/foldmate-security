@@ -126,6 +126,7 @@ async def test_restart_refuses_an_installer_changed_or_gone_after_download(tmp_p
     downloaded.write_bytes(b"MZ something else")
     with pytest.raises(updates.UpdateError, match="changed"):
         updater.restart(spawn=lambda *a, **k: pytest.fail("never started"))
+    assert (await updater.download())["state"] == "ready"  # 1.1.77: it can be downloaded again.
     downloaded.unlink()
     with pytest.raises(updates.UpdateError, match="missing"):
         updater.restart(spawn=lambda *a, **k: pytest.fail("never started"))

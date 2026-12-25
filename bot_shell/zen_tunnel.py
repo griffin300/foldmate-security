@@ -209,8 +209,9 @@ class DirectUpstream:
 
 async def connect_direct() -> DirectUpstream:
     """A plain TCP connection to one checked public address of opencode.ai:443. Every address
-    the name resolves to must be public, and the connection goes to a checked one only, so a
-    rebinding answer can't point it at this PC or the LAN. No TLS here: the bytes are OpenCode's."""
+    the name resolves to must be public, and the connection goes to a checked one only (each in
+    turn: cloud_transport.attempts), so a rebinding answer can't point it at this PC or the LAN. No
+    TLS here: the bytes are OpenCode's."""
     lockdown.refuse("cloud")  # Before anything is resolved.
     try:
         found = await asyncio.wait_for(
@@ -218,17 +219,18 @@ async def connect_direct() -> DirectUpstream:
         )
     except (OSError, TimeoutError):
         raise TunnelRefused(UNRESOLVED) from None
-    addresses = [str(entry[4][0]) for entry in found]
+    addresses = cloud_transport.in_turns(found)
     if not addresses or not all(cloud_transport.public(address) for address in addresses):
         raise TunnelRefused(PRIVATE)
-    lockdown.refuse("cloud")  # Again: the lookup can take a while.
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(addresses[0], PORT), CONNECT_SECONDS
-        )
-    except (OSError, TimeoutError):
-        raise TunnelRefused(UNREACHABLE) from None
-    return DirectUpstream(reader, writer)
+    for address, wait in cloud_transport.attempts(addresses, CONNECT_SECONDS):
+        lockdown.refuse("cloud")  # Again, before each: the lookup or the last one can take a while.
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(address, PORT), wait)
+        except (OSError, TimeoutError):
+            continue
+        cloud_transport.answered(address, addresses[0])
+        return DirectUpstream(reader, writer)
+    raise TunnelRefused(UNREACHABLE)
 
 
 async def relay_call(name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -32,6 +32,7 @@ from bot_shell.store import StateError
 from bot_shell.wallet import Wallet
 from bot_shell.wallet_redact import FIELD_MASK, card_like, digits
 from bot_shell.web import ORIGIN, create_app
+from tests.fixtures import pc_shell
 
 PHRASE = "synthetic wallet phrase 2026"
 PW = "Canary-Passw0rd-7Qz"
@@ -445,47 +446,9 @@ def test_the_clipboard_read_masks_the_text(desk, tmp_path):
     assert control["clipboard_text"] == "a plain note"
 
 
-class FakeJob:
-    """Stands in for the Windows job object: wraps nothing, closes nothing."""
-
-    def wrap(self, argv):
-        return argv
-
-    def close(self):
-        pass
-
-
-class FakeStream:
-    def __init__(self, data: bytes) -> None:
-        self.data = data
-
-    async def read(self, size: int) -> bytes:
-        chunk, self.data = self.data[:size], self.data[size:]
-        return chunk
-
-
-class FakeProcess:
-    def __init__(self, output: bytes) -> None:
-        self.stdout = FakeStream(output)
-        self.returncode = 0
-
-    async def wait(self) -> int:
-        return self.returncode
-
-
-def spawn_with(output: bytes):
-    async def spawn(*args, **kwargs):
-        return FakeProcess(output)
-
-    return spawn
-
-
 def test_pc_command_output_masks_what_the_script_printed(desk, tmp_path, monkeypatch):
     wallet_on(tmp_path)
-    monkeypatch.setattr("bot_shell.command_jobs.WindowsJob", FakeJob)
-    monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", spawn_with(f"token {PW}\ncard {CARD_SPACED}\n".encode())
-    )
+    pc_shell.install(monkeypatch, pc_shell.Reply(f"token {PW}\ncard {CARD_SPACED}\n".encode()))
     result = asyncio.run(
         desk.desktop.run_command(
             desk.thread, {"command": "Write-Output hello", "timeout_seconds": 10}

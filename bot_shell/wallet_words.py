@@ -759,39 +759,3 @@ def mentions(words: tuple[str, ...], text: str) -> bool:
         elif word in haystack:
             return True
     return False
-
-
-# CULOGIN (1.1.59): a cookie banner's accept-all control. Foldmate declines the non-essential cookies by
-# default, so it never presses these: it presses the decline control, or hands the banner over. Only the
-# words of accepting every cookie; a bare "Accept" (it may accept terms) is not in the list.
-CONSENT_ACCEPT_WORDS: tuple[str, ...] = (
-    "accept all",
-    "accept all cookies",
-    "accept cookies",
-    "allow all",
-    "allow all cookies",
-    "allow all cookies and continue",
-    "accept all and continue",
-    "i accept all cookies",
-    "alle akzeptieren",
-    "alle cookies akzeptieren",
-    "tout accepter",
-    "tout accepter les cookies",
-    "aceptar todo",
-    "aceptar todas las cookies",
-    "accetta tutto",
-    "accetta tutti i cookie",
-    "aceitar tudo",
-    "aceitar todos os cookies",
-    "принять все",
-    "すべて受け入れる",
-    "모두 수락",
-    "全部接受",
-    "接受所有",
-    "قبول الكل",
-)
-
-
-def is_consent_accept(label: Any) -> bool:
-    """Whether a control's name accepts every cookie (CONSENT_ACCEPT_WORDS)."""
-    return isinstance(label, str) and mentions(CONSENT_ACCEPT_WORDS, label)

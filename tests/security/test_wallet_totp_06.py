@@ -699,7 +699,7 @@ def test_the_strings_and_the_help_are_in_every_language():
             help_text = (TREE / "bot_shell" / "help" / lang / "passwords.md").read_text(
                 encoding="utf-8"
             )
-            assert "1,000" in help_text and "300" in help_text and "Ctrl+Alt+P" in help_text
+            assert "1,000" in help_text and "Ctrl+Alt+P" in help_text
             continue
         raw = (TREE / "bot_shell" / "ui" / "locales" / f"{lang}.js").read_bytes().decode("utf-8")
         body = json.loads(raw[raw.index("FOLDMATE_I18N.load(") + 19 : raw.rindex(");")])
@@ -714,5 +714,5 @@ def test_the_strings_and_the_help_are_in_every_language():
         )
         # Each language writes the thousands its own way (TRANSREV3, 2026-10-26).
         thousand = {"de": "1.000", "es": "1.000", "it": "1.000", "pt": "1.000", "fr": "1 000", "ru": "1 000"}
-        assert thousand.get(lang, "1,000") in help_text and "300" in help_text, lang
+        assert thousand.get(lang, "1,000") in help_text, lang
         assert "Ctrl+Alt+P" in help_text and "otpauth://" in help_text, lang

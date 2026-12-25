@@ -85,7 +85,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from bot_shell import wallet_slots, wallet_totp
+from bot_shell import i18n, wallet_slots, wallet_totp
 from bot_shell.secure_store import atomic_write, dpapi
 from bot_shell.store import StateError
 from bot_shell.wallet_purchase import ZERO_DECIMALS
@@ -98,6 +98,8 @@ from bot_shell.wallet_redact import (
 )
 
 FILE = "wallet.enc"
+# A Wallet set aside for a new one (set_aside): its two files, each with the date and time.
+SET_ASIDE = re.compile(r"wallet\.(?:enc|slots)\.[0-9]{8}-[0-9]{6}")
 MAGIC = b"PRM-WALLET-1\x00"
 # Worst case (WALLETTOTP, 2026-10-26, measured by test_wallet_totp_06): 1,000 logins with 8 long sites,
 # 256-character emoji passwords, 80-character labels and 64-byte keys, plus 500 audit rows and 2,000
@@ -185,6 +187,11 @@ IDLE_LOCKED = "The Wallet locked after a while without use. Unlock it again."
 FULL = "The Wallet is full. Delete or purge some items first."
 MSG_PHRASE_FIRST = "Set a master passphrase before saving a card."
 SAVE_FAILED = "The Wallet could not be saved. Nothing was changed; check free disk space and access, then try again."
+NO_FILE = "There is no Wallet here yet."
+ASIDE_OPEN = "Lock the Wallet first, then start a new one."
+ASIDE_FAILED = (
+    "The Wallet's file couldn't be moved, so nothing was changed. Close other programs that use it, then try again."
+)
 NO_ITEM = "No such Wallet item."
 CARD_NUMBER_IN_LABEL = "A label can't hold a card number."
 PHRASE_AGAIN = "Enter your master passphrase to copy this password."
@@ -961,7 +968,7 @@ class Wallet:
         try:
             size = path.stat().st_size
         except FileNotFoundError:
-            raise WalletError("There is no Wallet here yet.") from None
+            raise WalletError(NO_FILE) from None
         except OSError:
             raise WalletError(UNREADABLE) from None
         if size > MAX_FILE:
@@ -1037,7 +1044,9 @@ class Wallet:
         now = self._clock.monotonic()
         if self._failures >= LOCK_AFTER_FAILURES and now < self._retry_at:
             wait = math.ceil(self._retry_at - now)
-            raise WalletError(f"Wait {wait} seconds before trying the passphrase again.")
+            raise i18n.error(
+                WalletError, "wallet.wait_phrase", "Wait {n} seconds before trying the passphrase again.", n=wait
+            )
 
     def _failed(self) -> None:
         self._failures += 1
@@ -1230,6 +1239,9 @@ class Wallet:
             header = self._make_header(mode, passphrase, file_id, key)
             doc = _fresh(settings)
             body = _seal(key, _body_aad(mode, file_id), doc)
+            # Foldmate stopped between set_aside's two moves: the old Wallet's slots go beside it, not away.
+            for stamp in sorted(self._aside_stamps(FILE) - self._aside_stamps(wallet_slots.FILE))[-1:]:
+                self._slots_aside(stamp)
             # An earlier Wallet's slots (another file id) never open this one; they go now.
             self._save_slots(file_id, {})
             self._write(header.prefix + body)
@@ -1237,6 +1249,38 @@ class Wallet:
             if mode == 1:
                 self._phrase_at = self._typed_at = self._clock.monotonic()
                 self._hold_ok = True
+
+    def set_aside(self) -> None:
+        """Start again when this Wallet can't be opened (a forgotten passphrase, a damaged file): its
+        file, then wallet.slots, are renamed with today's date in the same folder, never deleted, and
+        setup() can make a new one. Put back by hand, both names as they were, they are the old Wallet
+        again. Refused while the Wallet is open, a recovery unlock included."""
+        with self._lock:
+            if self.unlocked:
+                raise WalletError(ASIDE_OPEN)
+            if not self.exists():
+                raise WalletError(NO_FILE)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self._clock.wall()))
+            try:
+                self._path().rename(self.root / f"{FILE}.{stamp}")  # Windows refuses a name that is taken.
+            except OSError:
+                raise WalletError(ASIDE_FAILED) from None
+            self._slots_aside(stamp)
+            self._forget_hold()
+            self._typed_at = None
+            self._failures = self._hello_failures = 0  # They counted tries on the old file.
+            self._retry_at = 0.0
+
+    def _slots_aside(self, stamp: str) -> None:
+        with contextlib.suppress(OSError, WalletError):  # Still there: the next setup() moves it.
+            self._slots_path().rename(self.root / f"{wallet_slots.FILE}.{stamp}")
+
+    def _aside_stamps(self, name: str) -> set[str]:
+        return {
+            path.name[len(name) + 1 :]
+            for path in self.root.glob(f"{name}.*")
+            if SET_ASIDE.fullmatch(path.name)
+        }
 
     def unlock(self, passphrase: str | None = None) -> None:
         with self._lock:
@@ -2215,9 +2259,10 @@ class Wallet:
             if requires_passphrase(kind) and self._hdr is not None and self._hdr.mode != 1:
                 raise WalletError(MSG_PHRASE_FIRST)
             if len(draft["items"]) + len(draft["deleted"]) >= MAX_ITEMS:
-                raise WalletError(
-                    f"The Wallet holds at most {MAX_ITEMS} items, including recently deleted ones."
-                )
+                raise i18n.error(
+                    WalletError, "wallet.items_full",
+                    "The Wallet holds at most {n} items, including recently deleted ones.", n=MAX_ITEMS,
+                )  # fmt: skip
             item = _new_item(kind, fields, int(self._clock.wall()))
             draft["items"].append(item)
             return item["handle"]
@@ -2364,9 +2409,10 @@ class Wallet:
 
     def totp_view(self, handle: str) -> dict[str, Any]:
         """The current two-factor code of a login and its seconds left, for the Wallet page's Show
-        code. Never the key. The page's own call, so it refreshes the idle timer. It asks what Copy
-        code asks (review L6): the master passphrase typed within PHRASE_WINDOW, or the page gets
-        the code "wallet_passphrase" and asks for it."""
+        code. Never the key. The person's click refreshes the idle timer; the box reading the next
+        code by itself doesn't (untouched). It asks what Copy code asks (review L6): the master
+        passphrase typed within PHRASE_WINDOW, or the page gets the code "wallet_passphrase" and
+        asks for it."""
         _check_handle(handle)
         with self._lock:
             self._require()
@@ -2562,7 +2608,10 @@ class Wallet:
                 if self._hdr is None or self._hdr.mode != 1:
                     raise WalletError("Turning purchase checks off needs the master passphrase.")
                 if confirm != PURCHASE_OFF_CONFIRM:
-                    raise WalletError(f"Type {PURCHASE_OFF_CONFIRM} to turn purchase checks off.")
+                    raise i18n.error(
+                        WalletError, "wallet.type_words_first", "Type {words} to turn purchase checks off.",
+                        words=PURCHASE_OFF_CONFIRM,
+                    )  # fmt: skip
                 self._verify(passphrase)
             self._commit(lambda draft: draft["settings"].__setitem__("purchase_check", enabled))
 

@@ -26,10 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bot_shell import engine_grammar
+from bot_shell import build_identity, engine_grammar
 from bot_shell.owned_task import finish as join_owned
 
-DOCKER = Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe")
+DOCKER = build_identity.program(Path(r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"))
 DOCKER_ENGINE = "npipe:////./pipe/dockerDesktopLinuxEngine"
 # Settings and host overrides that could point Docker at another engine, project or file.
 # Redirects and builder choices from the person's environment never reach Foldmate's Docker calls.
@@ -223,7 +223,7 @@ def system_folder() -> Path:
 
 
 WSL = system_folder() / "wsl.exe"  # By full path, never through PATH (6.2).
-ENGINE_DISTRO = "foldmate-engine"
+ENGINE_DISTRO = build_identity.own("foldmate-engine")  # One for every released Foldmate on a PC.
 NETNS = "/run/netns/foldmate"
 # Podman never runs in the shared namespace: the stack's namespace, or the build namespace for
 # builds and pulls (B1, measured 3.11), which the engine starts only for them.
@@ -635,7 +635,10 @@ def networking_mode(text: str | None) -> str:
     (12), so any section naming another mode wins."""
     # strict: a key or section given twice is unreadable, which refuses (WSL's own precedence
     # for duplicates isn't known; Inspector's review of 192).
-    parser = configparser.ConfigParser(interpolation=None, strict=True)
+    # A comment may follow a value or a section on its line, as WSL allows (1.1.77).
+    parser = configparser.ConfigParser(
+        interpolation=None, strict=True, inline_comment_prefixes=("#",)
+    )
     try:
         parser.read_string(text or "")
     except configparser.Error:

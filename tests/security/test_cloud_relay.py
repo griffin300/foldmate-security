@@ -368,11 +368,11 @@ def client_for(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN)
 
 
-async def test_relay_version_is_3_and_the_capability_says_so():
-    assert relay.RELAY_VERSION == 3
+async def test_relay_version_is_4_and_the_capability_says_so():
+    assert relay.RELAY_VERSION == 4  # 1.1.77: Claude's own Messages address (test_fusion_effort_1177), the cloud voices' endpoint.
     async with client_for(tunnel_app(Tor())) as client:
         answer = (await client.get("/admin/cloud/capability", headers={"Origin": ORIGIN})).json()
-    assert answer["relay"] == 3 and answer["direct_fallback"] is False
+    assert answer["relay"] == 4 and answer["direct_fallback"] is False
 
 
 @pytest.mark.parametrize(

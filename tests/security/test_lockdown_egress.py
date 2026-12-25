@@ -10,8 +10,8 @@ Disposable stores and synthetic peers only; nothing connects anywhere."""
 from __future__ import annotations
 
 import ast
-import functools
 import contextlib
+import functools
 import itertools
 from pathlib import Path
 from types import SimpleNamespace
@@ -198,11 +198,11 @@ async def test_online_connectors_and_programs_run_as_you_are_refused():
 
     checked: list[str] = []
 
-    def verify(spec):
+    async def session(_key, spec, _version):
         checked.append(spec["mode"])
         raise Reached
 
-    programs = SimpleNamespace(verify=verify, stop=lambda key: None)
+    programs = SimpleNamespace(session=session, stop=lambda key: None)
     domains = SimpleNamespace(programs_enabled=lambda: True, programs=programs)
     discover = {"operation": "discover"}
     with refused("connectors"):
@@ -346,7 +346,7 @@ async def test_dictation_installs_are_refused_and_a_stopped_one_says_why(tmp_pat
     service = dictation.Dictation(lambda: tmp_path / "dictation", transfer=transfer)
     service.start_install({"model": "base.en"})
     await service.task
-    assert "Local-only lockdown is on" in (service.last_error or "")
+    assert service.last_error is not None and "Local-only lockdown is on" in service.last_error.text
     with refused("downloads"):
         service.start_install({"model": "base.en"})
 
@@ -370,6 +370,8 @@ async def test_engine_checks_and_installs_are_refused_and_automatic_checks_skip(
             ("prism/install", {"confirm_install": True, "backend": "vulkan"}),
             ("strata/install", {"confirm_install": True}),  # The big model engine (T003).
             ("strata/mtp/install", {"confirm_install": True}),  # Its draft layer (MTP).
+            ("strata/engines/install", {"confirm_install": True, "families": ["main"]}),  # A model's engines (1.1.77).
+            ("strata/arrival", {"action": "go"}),  # "Download now" on Strata's own download.
         ):
             answer = await client.post("/api/runtimes/" + path, json=data, headers=headers)
             body = answer.json()
@@ -409,6 +411,7 @@ async def test_hosted_updates_are_refused_and_a_folder_channel_is_not(tmp_path, 
         state={"state": "available"},
         root=tmp_path,
         home=tmp_path / "home",
+        unwanted=lambda: False,  # 1.1.77: it is still an update of the kind the person wants.
     )
     with refused("updates"):
         await updates.Updater.download(updater)
@@ -468,8 +471,8 @@ def test_under_lockdown_the_model_is_told_web_search_isnt_possible(store):
         )
     plain = history.event_text("user", json.dumps({"text": "Hi"}), newest=True)
     assert plain == "Hi\n\n" + history.LOCKDOWN_NOTE  # Every newest message, not only a search.
-    assert "don't cite sources you didn't read" in history.SEARCH_OFF_NOTE
-    assert "Never cite or invent sources" in history.LOCKDOWN_NOTE
+    assert "answer from what you know" in history.SEARCH_OFF_NOTE
+    assert "answer the rest from what you know" in history.LOCKDOWN_NOTE
 
 
 # ---- The cached prompt survives a toggle (the lead's speed item, 2026-10-03) ----
@@ -510,6 +513,8 @@ CLIENTS = {
     # relay to the private web service (Tor); both refuse under lockdown, also per chunk.
     ("bot_shell/cloud_transport.py", "direct_client"): LOCKDOWN,
     ("bot_shell/cloud_transport.py", "relay_client"): LOCKDOWN,
+    # GOALCHECK (1.1.77): one more request to the model gateway's own app, inside this process (no socket).
+    ("bot_shell/code_goal_check.py", "ask"): "in process: the model gateway's app, which sends it as any step's request",
     # OpenCode Zen's tunnel (zen_tunnel.py, phase 1): one plain TCP connection to a checked public
     # address of opencode.ai:443 (TLS stays end to end). Lockdown is checked before it resolves and
     # before it connects; turning lockdown on closes its sockets (Tunnel._on_lockdown).
@@ -517,9 +522,22 @@ CLIENTS = {
     ("bot_shell/cli.py", "web_status"): "loopback: the private web service's health",
     ("bot_shell/cli.py", "developer"): "loopback: the Developer API, with the person's key",
     ("bot_shell/research_route.py", "direct_available"): "loopback: the web service's health",
+    ("bot_shell/native_web.py", "NativeWeb.healthy"): "loopback: the native web service's health (NATIVEWEB)",
+    ("bot_shell/native_web.py", "NativeWeb.keep_tor"): "loopback: tells the native web service that private search was turned on or off",
+    ("bot_shell/native_web.py", "NativeWeb.tor_view"): "loopback: how far the native web service's Tor is",
+    # PLANSEARCH (1.1.77): the plan's searches left, from Foldmate's own server; lockdown is checked first.
+    ("bot_shell/own_search.py", "Own.premium"): LOCKDOWN,
+    ("bot_shell/native_web.py", "free_port"): "loopback: a bind test on 127.0.0.1:0 for the native web service's ports",
+    ("bot_shell/native_web.py", "service_port"): "loopback: a bind test: whether its own port is free",
     ("bot_shell/desktop_install.py", "Installation.stopped"): "loopback: a bind test",
+    ("bot_shell/models_folder.py", "own_address"): "a bind test: whether an IP address is one of this PC's own; nothing is sent",
     # 1.1.37 (c3-tts): the speech-only llama-server, on 127.0.0.1 only (tts_server.py).
     ("bot_shell/tts_server.py", "free_port"): "loopback: a bind test on 127.0.0.1:0 for the speech server's port",
+    ("bot_shell/dexter_worker.py", "free_port"): "loopback: a bind test on 127.0.0.1:0 for Dexter's keyed server",
+    # POINTER STUDENT (1.1.77 dev): our pointer model's llama-server, on 127.0.0.1 only (student_host.py).
+    ("bot_shell/student_host.py", "free_port"): "loopback: a bind test on 127.0.0.1:0 for the pointer student's server",
+    ("bot_shell/student_host.py", "healthy"): "loopback: the pointer student's llama-server /health on 127.0.0.1",
+    ("bot_shell/student_pointer.py", "ask"): "loopback: the pointer student's llama-server; any URL but http://127.0.0.1:<port> is refused first",
     ("bot_shell/tts_server.py", "default_health"): "loopback: the speech server's /health on 127.0.0.1",
     ("bot_shell/tts_server.py", "post_tts"): "loopback: the speech server; any URL but http://127.0.0.1:<port> is refused first",
     # ComfyUI (W649): the person's own ComfyUI on 127.0.0.1 only (plain HTTP; redirects refused, no proxy).
@@ -527,7 +545,7 @@ CLIENTS = {
     # Imagine's stdio launcher for outside agents (W657): forwards a client's messages, with its
     # token, to the agents listener on 127.0.0.1 only (imagine_mcp_stdio.target refuses anything else).
     ("bot_shell/imagine_mcp_stdio.py", "forward"): "loopback: the Imagine agents listener",
-    ("bot_shell/developer_api.py", "DeveloperApi.start"): "loopback: the developer API listener",
+    ("bot_shell/developer_api.py", "DeveloperApi._start"): "loopback: the developer API listener",
     # PREVIEW (1.1.71, reviewed by the lead 2026-12-04 in the bug hunt): the Code tab preview's own browser's DevTools on
     # 127.0.0.1 (no proxy); the bridge refuses the preview under lockdown before a browser starts (code_preview WORDS lockdown).
     ("bot_shell/code_preview.py", "page_socket"): "loopback: the preview browser's DevTools on 127.0.0.1",
@@ -545,6 +563,7 @@ CLIENTS = {
     # The engine distro's pinned packages, from Debian's onion mirror through Foldmate's own Tor;
     # refuses under lockdown before it starts and at every chunk.
     ("bot_shell/engine_build.py", "download.fresh"): LOCKDOWN,
+    ("bot_shell/vc_fetch.py", "fetch"): LOCKDOWN,  # Microsoft's runtime, from Microsoft, at the person's click (1.1.77).
     # Foldmate's own updates straight from its GitHub releases over HTTPS (the user's choice,
     # batch 333); refuses under lockdown before it connects and at every chunk.
     ("bot_shell/updates.py", "DirectTransport.client"): LOCKDOWN,
@@ -552,7 +571,7 @@ CLIENTS = {
     ("bot_shell/domain_oauth.py", "Callback.start"): "loopback: a sign-in's callback listener",
     ("bot_shell/engine_service.py", "port_taken"): "loopback: is Windows' 8088 already answering",
     ("bot_shell/isolated_coder.py", "WorkerChannel.__call__"): "loopback: the model gateway",
-    ("bot_shell/launch.py", "ready"): "loopback: the app's own health",
+    ("bot_shell/launch.py", "asked"): "loopback: the app's own health",
     # The update card watches the app's own /health while it restarts (W554, http.client).
     ("bot_shell/update_card.py", "host_health"): "loopback: the app's own health",
     # Explorer's Foldmate menu (batch 289): one file's path to the app's own host.
@@ -585,6 +604,9 @@ CLIENTS = {
     # to the private link's own loopback listener.
     ("bot_shell/lan_link.py", "listening"): LOCKDOWN,
     ("bot_shell/lan_link.py", "LanLink._forward"): "loopback: the private link's own listener",
+    # The Foldmate account (ACCOUNTS, 1.1.77): its server refuses here; none is chosen in a shipped build.
+    ("bot_shell/foldmate_account.py", "Session._ask"): LOCKDOWN,
+    ("bot_shell/cloud_credits.py", "loopback"): "loopback: in development only, an account server on this PC (foldmate_account.DEVELOPMENT); LOCKDOWN too",
     # The account relay (RELAY, 1.1.59): its WebSockets to the person's relay host refuse under lockdown
     # themselves (and no host is set by default); its forward goes to the private link's own listener.
     ("bot_shell/relay_link.py", "RelayLink._dial"): LOCKDOWN,
@@ -601,6 +623,7 @@ CLIENTS = {
     ("bot_shell/web.py", "create_app.browser_refuse_wallet"): "loopback: the private browser's deny on 127.0.0.1:8088",
     ("local_llama/runtime.py", "http_client"): "loopback: llama-server",
     ("local_llama/runtime.py", "check_port"): "loopback: a port check",
+    ("local_llama/runtime.py", "gone"): "loopback: whether the model server still has its engine",
     ("local_llama/runtime.py", "check_private_web"): "loopback: the private web service",
     ("mcp_bridge/browser_smoke_test.py", "smoke"): "loopback: a developer smoke test",
     # The private web service (stopped in lockdown); its callers refuse first (router, research).
@@ -645,6 +668,9 @@ DOCKER = {
     # from its read-only mount (no registry, no network: the transport is a local file), in place
     # of `podman load` from stdin. Offline by design: an import under lockdown still works.
     ("bot_shell/engine_offline.py", "Offline.load"): "a payload archive, read in place",
+    # 1.1.77: `podman pull dir:<PAYLOAD_ROOT>/<role>`, an update's image as a local folder on a read-only mount (no
+    # registry). Its download refuses under lockdown; turning lockdown on stops a load (Startup.cancel_services).
+    ("bot_shell/engine_update.py", "EngineUpdate.pull"): "an update's image folder, read in place",
 }
 NETWORK = {
     "httpx.Client",

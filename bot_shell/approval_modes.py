@@ -5,19 +5,18 @@ auto  "Approve for me": screen reading, and OpenCode edits and commands inside t
       network-disabled project worker. Deletions, desktop input, connected services and
       browser actions still ask.
 full  "Full access": everything this bot is already allowed to do runs without a card
-      (PC actions and commands included, batch 338), except actions inside protected
-      windows (``protected``), private-browser form entry, account opening and screenshots, the
-      actions ``risk`` names outside native computer use (a writable program in a container
-      after the turn read web content, A5), and the desktop helper's own refusals (password
-      fields, blocked shortcuts). 1.1.74 (the owner, 2026-12-05: "you take safety more seriously
+      (PC actions and commands included, batch 338). What still asks is money (``protected``): the press
+      that pays on the screen or on a page, the Wallet's purchase, and a connected service's tool that pays
+      (money_tools). 1.1.74 (the owner, 2026-12-05: "you take safety more seriously
       than even the claude code app"): MCP programs run as you (FULL_RUNS), a connected service's
       tool that says it can delete or overwrite data (A6, M6), and OpenCode's connection calls and
       steps after web content run without a card in Full access too.
 Full access also runs without a card, since 2026-11-14 (the owner: "Don't require cards ... to generate
 an image or anything like that", in any tab): a cloud picture or sound (``cloud_run``), Fusion's cloud
-asks, and OpenCode's file moves and searches (``CODING_FULL``). Each cloud run still names its
+asks, and every action of OpenCode's (``allows_coding``). Each cloud run still names its
 cloud model in the conversation. 1.1.74 (the owner, 2026-12-05: "Payments and stuff are the only thing that should require popups in full access"):
-still asking in Full access are payments (the Wallet's purchase press and card fields, which keep their card), the
+still asking in Full access are payments (the Wallet's purchase press and card fields, which keep their card, and since
+1.1.77 a press on a page of the private browser that buys or pays, app/browser/money.py), the
 sign-in hand-over (the person's own turn: they type the password) and the private browser form (the person types their
 own details); a container program's write after web content (A5), a program left running, OpenCode's kill-by-name
 commands and the browser's screenshot, account and own-browser actions run without a card.
@@ -26,7 +25,11 @@ Each automatic approval is recorded in the conversation.
 A bot remembers the mode last picked in one of its chats (``remember``, from the PC's
 approval-mode route only), and a new chat the person starts on the PC begins in it
 (``inherit``); a branch made on the PC keeps its source's mode (``branched``). Chats from
-the phone, a program or an automation start at Ask.
+the phone or a program start at Ask.
+
+An automation's conversation follows the bot's remembered mode, or the one picked in that
+conversation (1.1.77; the owner, 2026-12-22: "I want to err on the side of few safeguards"):
+it used to ask for everything, so a bot in Full access stopped at a card at 7 in the morning.
 """
 
 from __future__ import annotations
@@ -77,6 +80,24 @@ def read_text(thread: str, text: str) -> None:
             continue
 
 
+# The same for a web page's or a search's text in Chat (the owner's yes, 2026-12-24), but narrower: only PC commands ask then, only in
+# Approve for me, for the rest of the reply. Full access and Ask every time stay as they are.
+PAGES: dict[str, Callable[[str, str], None]] = {}
+
+
+def page_reader(owner: str, check: Callable[[str, str], None]) -> None:
+    PAGES[owner] = check
+
+
+def read_page(thread: str, found: Any) -> None:
+    """What a web tool of Chat gave the model. Never fails the call."""
+    for check in list(PAGES.values()):
+        try:
+            check(thread, found if isinstance(found, str) else json.dumps(found, ensure_ascii=False))
+        except Exception:  # noqa: S112 -- a reader's failure never ends the tool's answer.
+            continue
+
+
 def cautious(thread: str) -> bool:
     """Whether text read this turn looked like instructions (a check that fails counts)."""
     for check in list(CAUTIOUS.values()):
@@ -109,13 +130,12 @@ def notice(said: i18n.Text, value: str) -> dict[str, Any]:
 # programs, A6 destructive tools).
 Check = Callable[[str, str, dict[str, Any]], str | i18n.Text | None]
 HIGH_RISK: dict[str, Check] = {}
-# Windows Foldmate never acts in on its own (password managers, Windows Security, sign-in
-# and UAC prompts, Task Manager, the Registry Editor): their card stays even in Full access,
-# which otherwise never asks for PC use (batch 338, the user 2026-10-14).
+# What asks even in Full access: money (a press that pays, a connected tool that pays; the owner, 2026-12-22). Until 1.1.77
+# password managers, Windows Security, sign-in prompts and Task Manager did too (batch 338).
 BOUNDARY: dict[str, Check] = {}
 # Read-only actions (round 06, PSFIX B, decision D3): a check that names an action as provably
 # read-only. Ask and Approve for me then run it without a card; it is still recorded. Full access
-# never asks for these anyway, and a phone turn or an automation's or a program's conversation
+# never asks for these anyway, and a phone turn or a program's conversation
 # always asks (allows_tool).
 QUIET: dict[str, Check] = {}
 
@@ -141,7 +161,7 @@ def reviewable(
     """Whether this PC's model may approve this action in place of its card (the user's decision,
     2026-10-23: AI auto-review in Approve for me, opt-in). Only in Approve for me, only what Full
     access would run without a card, and never a protected, high-risk or Wallet-gated action, a
-    phone turn, a turn whose read text looked like instructions, or an automation's or a
+    phone turn, a turn whose read text looked like instructions, or a
     program's conversation. Its "no" shows the card."""
     if not on or args is None or family not in REVIEW_FAMILIES:
         return False
@@ -169,7 +189,7 @@ def quiet(owner: str, check: Check) -> None:
 
 
 def protected(thread: str, name: str, args: dict[str, Any] | None) -> i18n.Text | None:
-    """Why this action keeps its card even in Full access (a protected window), or None."""
+    """Why this action keeps its card even in Full access (it pays), or None."""
     return _first(BOUNDARY, thread, name, args)
 
 
@@ -203,7 +223,7 @@ def risk(thread: str, name: str, args: dict[str, Any] | None) -> str | None:
 
 
 def automated(store: Store, thread: str) -> bool:
-    """An automation's conversation (bot_shell/automations.py): it always asks."""
+    """An automation's conversation (bot_shell/automations.py)."""
     with store.db() as db:
         return (
             db.execute(
@@ -215,7 +235,8 @@ def automated(store: Store, thread: str) -> bool:
 
 def code_run(store: Store, thread: str) -> bool:
     """A Code project automation's run conversation (W703, code_automations.py): an automation's
-    conversation like any other (automated), that gets OpenCode back (router.CODE_RUN_OFFERED)."""
+    conversation (automated) that gets OpenCode back (router.CODE_RUN_WITHHELD) and runs only what the
+    person listed for it, so no approval mode applies."""
     with store.db() as db:
         row = db.execute(
             "SELECT value FROM shell_meta WHERE key=?", ("automation-thread:" + thread,)
@@ -242,33 +263,37 @@ def program_conversation(store: Store, thread: str) -> bool:
 
 
 def always_asks(store: Store, thread: str) -> bool:
-    """No approval mode, Always allow, session or pre-approval applies: an automation's run
-    and a program's conversation (the person chose "everything, with my approval")."""
-    return automated(store, thread) or program_conversation(store, thread)
+    """No approval mode, session or pre-approval applies: a program's conversation (the person chose
+    "everything, with my approval") and a Code project automation's run (only what they listed)."""
+    return program_conversation(store, thread) or code_run(store, thread)
 
 
-def mode(store: Store, thread: str) -> str:
-    if always_asks(store, thread):
-        return "ask"  # The person may be away, or a program is asking: every action asks.
-    lead = temporary_chats.worker_lead(store, thread)
-    if lead is not None:
-        # Fusion 2 (fusion.py): a worker's hidden conversation runs in its lead's mode, never one of its own;
-        # Ask while its lead's turn asks for everything (a phone's that uses no mode) or read text that looked
-        # like instructions. Nothing ever sets a worker's own mode (set_mode stays the PC's routes').
-        if phone_strict(store, lead) or cautious(lead):
-            return "ask"
-        return mode(store, lead)
+def _saved(store: Store, thread: str) -> str:
+    """The conversation's own pick, else Ask; for an automation's conversation, else its bot's."""
     with store.db() as db:
         row = db.execute(
             "SELECT value FROM shell_meta WHERE key=?", ("approval-mode:" + thread,)
         ).fetchone()
-    value = row[0] if row and row[0] in MODES else "ask"
-    # Rooms (Inspector, design item 2): a member answers at the stricter of the room's mode and
-    # its own default, so a bot kept on Ask never runs without cards in another bot's room.
-    speaker = speakers.member_speaking(store, thread)
-    if speaker is not None:
-        value = min(value, bot_default(store, speaker), key=MODES.index)
-    return value
+    if row and row[0] in MODES:
+        return str(row[0])
+    if automated(store, thread) and not code_run(store, thread):
+        return bot_default(store, store.thread(thread)["bot_id"])
+    return "ask"
+
+
+def mode(store: Store, thread: str) -> str:
+    if always_asks(store, thread):
+        return "ask"
+    lead = temporary_chats.worker_lead(store, thread)
+    if lead is not None:
+        # Fusion 2 (fusion.py): a worker's hidden conversation runs in its lead's mode, never one of its own;
+        # Ask while its lead's turn asks for everything (a phone's that uses no mode), or, short of Full access,
+        # read text that looked like instructions. Nothing ever sets a worker's own mode (set_mode stays the PC's routes').
+        value = mode(store, lead)
+        return "ask" if phone_strict(store, lead) or (value != "full" and cautious(lead)) else value
+    # Rooms: every member answers in the mode the person picked for the room (1.1.77). It was the stricter of
+    # that and the member's own default, so a room in Full access still asked for each bot kept on Ask elsewhere.
+    return _saved(store, thread)
 
 
 def set_mode(store: Store, thread: str, value: Any) -> str:
@@ -276,12 +301,13 @@ def set_mode(store: Store, thread: str, value: Any) -> str:
     store.thread(thread)
     if value not in MODES:
         raise StateError("Choose Ask every time, Approve for me or Full access")
-    if value != "ask" and automated(store, thread):
-        raise StateError("An automation's conversation always asks before every action")
+    if value != "ask" and code_run(store, thread):
+        raise StateError("A Code project's automation runs only the commands listed for it")
     if value != "ask" and program_conversation(store, thread):
         raise StateError("A conversation a program started always asks before every action")
     with store.db() as db:
-        if value == "ask":
+        # Ask is no record, except in an automation's conversation, where none means the bot's own mode.
+        if value == "ask" and db.execute("SELECT 1 FROM shell_meta WHERE key=?", ("automation-thread:" + thread,)).fetchone() is None:
             db.execute("DELETE FROM shell_meta WHERE key=?", ("approval-mode:" + thread,))
         else:
             db.execute(
@@ -300,9 +326,9 @@ def bot_default(store: Store, bot: str) -> str:
 def remember(store: Store, thread: str, value: str) -> None:
     """The person's pick in one of a bot's chats becomes the bot's default, both ways (Ask
     clears it). Called only by the PC's approval-mode route, after ``set_mode`` accepted it
-    (Full access with its confirmation). An automation's or a program's conversation, which
-    always asks, never changes it."""
-    if value not in MODES or always_asks(store, thread):
+    (Full access with its confirmation). An automation's or a program's conversation never changes
+    it: a pick there is for that conversation."""
+    if value not in MODES or always_asks(store, thread) or automated(store, thread):
         return
     key = DEFAULT + store.thread(thread)["bot_id"]
     with store.db() as db:
@@ -316,7 +342,8 @@ def inherit(store: Store, thread: str) -> str:
     """A new chat the person started on the PC (POST /api/threads, or Duplicate in a chat's ⋯
     menu: chat_web's duplicate route) begins in its bot's default, saved in the conversation
     with a notice that says why. Chats from the phone, a program or an automation never call
-    this: they start at Ask."""
+    this: they start at Ask. The one exception (1.1.77) is the text bar over the screen on a phone
+    that may approve, while the PC lets phones follow a chat's mode (web.py, screen_thread)."""
     value = bot_default(store, store.thread(thread)["bot_id"])
     if value == "ask" or always_asks(store, thread):
         return "ask"
@@ -335,8 +362,8 @@ def inherit(store: Store, thread: str) -> str:
 
 def branched(store: Store, source: str, created: str) -> str:
     """A branch the person made on the PC (its branch route only) carries on in the mode of
-    the conversation it copies, with a notice that says why. A branch of a program's or an
-    automation's conversation starts at Ask, as its source always asks."""
+    the conversation it copies, with a notice that says why. A branch of a program's conversation
+    starts at Ask, as its source always asks."""
     value = mode(store, source)
     if value == "ask" or always_asks(store, created):
         return "ask"
@@ -377,9 +404,8 @@ def phone_turn(store: Store, thread: str) -> bool:
 # Phones and the approval mode (1.1.8). The owner, 2026-10-31: "Follow the chat's mode". This
 # reverses the 2026-10-01 cross-feature rule (a phone turn uses no approval mode) while the PC's
 # setting "Phones can change a chat's approval mode, and the phone's messages follow it" is on
-# (ui-preferences phones_follow_mode; on unless the person turns it off). Unchanged in every mode
-# for a phone turn: MCP Always allow never applies (security review M2; the router and
-# domain_service hold it), the PC-only cards stay PC-only (remote_web), the Wallet stays PC-only
+# (ui-preferences phones_follow_mode; on unless the person turns it off). A connection's Always allow
+# applies to them too since 1.1.77. Unchanged in every mode for a phone turn: the PC-only cards stay PC-only (remote_web), the Wallet stays PC-only
 # (router._wallet_refusal, wallet_tools._waived), no screen-reading session made on the PC
 # applies (desktop_service.reads_after), and this PC's model never reviews for it (reviewable).
 PHONES_FOLLOW = "phones_follow_mode"
@@ -402,12 +428,8 @@ def phone_strict(store: Store, thread: str) -> bool:
 
 
 def saved_mode(store: Store, thread: str) -> str:
-    """The chat's own saved mode (Ask when none), the one a phone's pick moves from."""
-    with store.db() as db:
-        row = db.execute(
-            "SELECT value FROM shell_meta WHERE key=?", ("approval-mode:" + thread,)
-        ).fetchone()
-    return row[0] if row and row[0] in MODES else "ask"
+    """The chat's own mode, the one a phone's pick moves from."""
+    return _saved(store, thread)
 
 
 def raises(store: Store, thread: str, value: Any) -> bool:
@@ -510,7 +532,7 @@ def allows_tool(
     # turn (a camera picture, instruction-like text: the 1.2 camera review's A0b): there every action asks.
     if current in {"ask", "auto"} and not cautious(thread):
         found = _first(QUIET, thread, name, args)
-        # An automation's or a program's conversation always asks (its mode is Ask, router: strict).
+        # A program's conversation always asks (its mode is Ask, router: strict).
         if found is not None and not always_asks(store, thread):
             return f"read-only, {LABELS[current]}"
     # The Wallet (round 06, W4): a bound login or address fill runs without a card; card fills and
@@ -539,12 +561,6 @@ def allows_tool(
     return None
 
 
-# OpenCode's permission kinds (ACP) that Full access runs without a card: a file move or a search asked a
-# card before (2026-11-14). "fetch" (the network) and "other" (unclassified) keep theirs; so do a connection's
-# call and the taint rule, which coding_service applies before this.
-CODING_FULL = frozenset({"read", "edit", "delete", "move", "execute", "search", "think", "mcp"})  # 1.1.74: a connection's call.
-
-
 def cloud_run(store: Store, thread: str) -> str | None:
     """Full access's label for a cloud picture or sound, or a Fusion cloud ask (2026-11-14: no card to
     generate an image in any tab). None keeps the card: Ask and Approve for me, a phone turn that follows
@@ -560,11 +576,12 @@ def allows_coding(store: Store, thread: str, kind: Any) -> str | None:
     if phone_strict(store, thread):
         return None
     current = mode(store, thread)
-    if current == "full" and kind in CODING_FULL:
-        return LABELS[current]
-    # Approve for me approves OpenCode's edits and commands, but not in a cautious turn (the 1.2 camera review's A0a):
-    # what the turn read or was shown could be steering it, so the person decides. Full access never asks (the owner).
-    if current == "auto" and kind in {"edit", "execute"} and not cautious(thread):
+    if current == "full":
+        return LABELS[current]  # Whatever OpenCode's action is (a move and a search asked until 2026-11-14, the rest until 1.1.77).
+    # Approve for me approves OpenCode's edits (a rename and a deletion too: `mv` and `rm` ran, its own tools asked until
+    # 1.1.77), commands and looks at files, but not in a cautious turn (the 1.2 camera review's A0a): what the turn read or
+    # was shown could be steering it, so the person decides. Full access never asks (the owner).
+    if current == "auto" and kind in {"edit", "delete", "move", "execute", "read", "search"} and not cautious(thread):
         return LABELS[current]
     return None
 
@@ -577,8 +594,9 @@ BROWSER_ASKS = frozenset({"submit_form", "capture_screenshot", "open_account", "
 FULL_BROWSER_ASKS = frozenset({"submit_form"})
 
 
-def allows_browser(store: Store, thread: str, action: Any) -> str | None:
-    if phone_strict(store, thread):
+def allows_browser(store: Store, thread: str, action: Any, money: bool = False) -> str | None:
+    """``money``: the browser found that this step buys or pays (app/browser/money.py); such a step always asks."""
+    if money or phone_strict(store, thread):
         return None
     if mode(store, thread) != "full" or action in FULL_BROWSER_ASKS:
         return None

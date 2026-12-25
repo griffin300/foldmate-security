@@ -254,15 +254,17 @@ def backed_up(tmp_path):
     store.close()
 
 
-def test_a_restore_keeps_the_lock_set_and_counts_the_folder_chat(backed_up):
+def test_a_restore_keeps_the_lock_set_the_folders_lock_included(backed_up):
+    """1.1.77: folders come back, so their locks do too (recovery_settings.py)."""
     store, companion, mine = backed_up["store"], backed_up["companion"], backed_up["mine"]
     with store.db() as db:
         saved = db.execute("SELECT value FROM shell_meta WHERE key=?", (locks.KEY,)).fetchone()[0]
     rows, counts = restore(store, backed_up["project"])
     assert rows[locks.KEY] == saved and json.loads(rows[locks.OPTIONS]) == {"idle_minutes": 5, "on_switch": True}
     assert rows[locks.CHARACTER + companion] == "on" and rows[locks.CHAT + mine] == "on"
-    assert not [key for key in rows if key.startswith(locks.FOLDER)] and locks.CHAT + "e" * 32 not in rows
-    assert (counts["unlocked_chats"], counts["unlocked_companions"]) == (1, 0)  # The folder's chat only.
+    (folder,) = [key[len(locks.FOLDER) :] for key in rows if key.startswith(locks.FOLDER)]
+    assert folder in [value for key, value in rows.items() if key.startswith(folders.MEMBER)] and locks.CHAT + "e" * 32 not in rows
+    assert "unlocked_chats" not in counts and "unlocked_companions" not in counts  # Only the lock of a chat that is gone stayed out.
 
 
 def test_a_restore_drops_the_whole_set_when_the_password_record_fails_its_checks(backed_up):

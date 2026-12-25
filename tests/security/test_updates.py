@@ -455,6 +455,9 @@ def test_the_launcher_restores_the_previous_version_once(tmp_path, monkeypatch):
     from bot_shell import launch
 
     starts = []
+    (tmp_path / "updates").mkdir()
+    (tmp_path / "updates" / "pending.json").write_text("{}")
+    monkeypatch.setattr(launch, "HOME", tmp_path)
     monkeypatch.setattr(launch, "restrict_directory", lambda _path: None)
     monkeypatch.setattr(launch, "ready", lambda: bool(starts) and starts[-1] == "ready")
     monkeypatch.setattr(launch, "owned_alive", lambda: False)

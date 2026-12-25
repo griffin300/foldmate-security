@@ -162,7 +162,7 @@ def test_commit_failure_before_publish_requires_reopen_and_inspection(tmp_path):
     connection.deserialize(store.connection.serialize())
     store.connection.close()
     store.connection = connection
-    with pytest.raises(StorageWriteError, match="commit could not be verified"):
+    with pytest.raises(StorageWriteError, match="couldn't confirm that the last change was saved"):
         store.append(thread, "user", {"text": "PUBLISHED_BUT_UNCERTAIN"})
     assert store.poisoned
     path = store.path
@@ -465,7 +465,7 @@ def test_unsavable_quota_notice_remains_visible_and_keeps_recovery_marker(tmp_pa
             ).fetchone()
     with store.maintenance():
         store.recover()
-    assert "app closed" in store.events(thread)[-1]["body"]["text"].lower()
+    assert "foldmate closed" in store.events(thread)[-1]["body"]["text"].lower()
     store.close()
 
 

@@ -1,4 +1,4 @@
-"""Private search (Tor): the person's switch for how web searches and page reads leave this PC
+"""Web research through Tor: the person's switch for how web searches and page reads leave this PC
 (2026-10-06; the chat bar's tools menu).
 
 Off (the default since the owner's order of 2026-10-25): faster, directly, through the private
@@ -34,10 +34,11 @@ from fastapi import FastAPI, Request
 
 from bot_shell.store import StateError, Store, encode
 from local_llama.hardware import port_owners
+from mcp_bridge import web_address
 
 KEY = "research-route"
 WEB = frozenset({"search_web", "deep_research", "read_url", "read_urls"})
-HEALTH = "http://127.0.0.1:8088/health"
+HEALTH = web_address.ENGINE + "/health"  # This run's service, read when it is asked (health_url).
 
 
 def tor_on(store: Store | None) -> bool:
@@ -57,20 +58,39 @@ def tor_on(store: Store | None) -> bool:
     return not (isinstance(value, dict) and value.get("tor") is False)
 
 
+def tor_chosen(store: Store | None) -> bool:
+    """Whether the person turned private search on, as far as that can be read now. A locked profile is a no here, where
+    ``tor_on`` says yes so that nothing goes direct meanwhile: Tor isn't started for someone who may never have asked."""
+    if store is None:
+        return False
+    with contextlib.suppress(StateError, OSError, sqlite3.Error):
+        with store.db() as db:
+            db.execute("SELECT 1 FROM shell_meta WHERE key=?", (KEY,)).fetchone()
+        return tor_on(store)
+    return False
+
+
+changed: Callable[[bool], None] | None = None  # The running host's (Startup.tor_changed): Tor connects at once.
+
+
 def set_tor(store: Store, on: bool) -> None:
     with store.db() as db:
         db.execute("INSERT OR REPLACE INTO shell_meta VALUES (?,?)", (KEY, encode({"tor": on})))
+    if changed is not None:
+        changed(on)
 
 
 # 2026-11-25: browser_open's session keeps the route it was opened on (the private web service's
-# BrowserSession.route), so only the open asks for it; the session's other calls need no route.
-BROWSER_OPEN = "browser_open"
+# BrowserSession.route), so only the open asks for it; the service reads no route on the session's other calls.
+# 1.1.77: those name the person's route too. It is what llama_stdio.ready measures the service by, and on "tor" every
+# step after the open was refused while Tor's search engine was down, which a page opened Direct never uses.
+BROWSER = "browser_"
 
 
 def route_for(store: Store | None, tool: str) -> str:
-    """The route a call asks for: direct only for the four web tools and browser_open, with Tor not
-    turned on."""
-    return "direct" if (tool in WEB or tool == BROWSER_OPEN) and not tor_on(store) else "tor"
+    """The route a call asks for: direct only for the four web tools and the private browser's, with Tor not turned
+    on."""
+    return "direct" if (tool in WEB or tool.startswith(BROWSER)) and not tor_on(store) else "tor"
 
 
 # BROWSERROUTE (1.1.64; bug review 2, BUG2-42): since 1.1.63 a research browser session takes the switch's route when it
@@ -96,11 +116,11 @@ def opened_route(session: str) -> str:
 
 
 # BROWSERSWITCH (1.1.64; bug review 4, BUG4-01): a session keeps the route it was opened on, so after the person turned
-# Private search (Tor) on, a page opened Direct was still reused and its next steps were fetched Direct. With Tor on, a
+# Web research through Tor on, a page opened Direct was still reused and its next steps were fetched Direct. With Tor on, a
 # session this host didn't open on Tor is never used again: an open of the same page opens it anew (on Tor), and a step
 # on it is refused with these words. With Tor off, a Tor session may carry on: more private than asked, never less.
 SWITCHED = (
-    "Private search (Tor) was turned on after this page was opened, so this browser session isn't used any more. Open "
+    "Web research through Tor was turned on after this page was opened, so this browser session isn't used any more. Open "
     "the page again with browser_open: it goes through Tor."
 )
 
@@ -135,11 +155,15 @@ def publish(store: Store | None) -> None:
                 leftover.unlink()
 
 
+def health_url() -> str:
+    return web_address.at(HEALTH.removesuffix("/health")) + "/health"
+
+
 async def web_listening() -> bool:
     """Whether a program listens on the private web service's port, or it can't be told (not
     Windows). Nothing there: a connect would wait about 2 s on Windows before it is refused, and
     a turn, the composer's chips and Tools & integrations waited on that (W610)."""
-    return await asyncio.to_thread(port_owners, urlsplit(HEALTH).port) != set()
+    return await asyncio.to_thread(port_owners, urlsplit(health_url()).port) != set()
 
 
 async def direct_available() -> bool | None:
@@ -156,7 +180,7 @@ async def direct_available() -> bool | None:
             timeout=httpx.Timeout(3),
             verify=HEALTH.startswith("https://"),
         ) as client:
-            health = (await client.get(HEALTH)).json()
+            health = (await client.get(health_url())).json()
     except (httpx.HTTPError, ValueError):
         return None
     return isinstance(health, dict) and health.get("direct_route") is True
@@ -177,6 +201,8 @@ def install(
         answer is shown: the menu never waits on it otherwise."""
         on = tor_on(store)
         publish(store)  # Unlocked by now when the menu looks: the adapter sees the choice.
+        if changed is not None:
+            changed(tor_chosen(store))
         check = available or direct_available
         return {"tor": on, "direct_available": None if on else await check()}
 

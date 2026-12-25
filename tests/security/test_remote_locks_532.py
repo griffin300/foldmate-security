@@ -129,7 +129,7 @@ def refused_as_locked(response):
         response.status_code == 423
         and data.get("code") == "chat_locked"
         and data.get("key") == "phone.chat_locked"
-        and data.get("detail") == "This chat is locked. Type the lock password to open it on this phone."
+        and data.get("detail") == "This chat is locked. Type the password for your chats to open it on this phone."
         and data.get("can_unlock") is True
     )
 
@@ -303,10 +303,10 @@ def test_the_phones_own_gate_keeps_the_text_out_even_if_the_list_had_it(tmp_path
         operations = h.app.state.operations
         listed = operations.threads
 
-        def unblanked():
+        def unblanked(rows=None):
             return [
                 row | {"title": "Leaked title 532", "goal": "Leaked goal 532", "folder_name": "F"}
-                for row in listed()
+                for row in listed(rows)
             ]
 
         operations.threads = unblanked

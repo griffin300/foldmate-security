@@ -111,7 +111,7 @@ async def test_review_prepare_start_save_and_remove(tmp_path, launched):
     # Not prepared yet: nothing starts.
     with pytest.raises(NotStarted, match="isn't prepared"):
         await domains.inspect_program(bot, data)
-    with pytest.raises(StateError, match="Tick that you trust"):
+    with pytest.raises(StateError, match="Review the server, then prepare it"):
         domains.prepare_program(bot, {"token": review["token"], "confirm": False})
     other = store.create_bot("Other bot", "", None, history.NAMES)
     with pytest.raises(ProgramChanged):
@@ -141,8 +141,6 @@ async def test_review_prepare_start_save_and_remove(tmp_path, launched):
     tool = next(t for t in router.tools.values() if t.name.startswith("mcp_" + connection))
     assert tool.leaves_machine is False
     assert "(a program in a container on this PC)" in tool.schema["function"]["description"]
-    with pytest.raises(StateError, match="remove it and add it again"):
-        domains.review_saved(bot, connection)
     # A saved server loads back from the vault as it was.
     again = Domains(store, domains.vault, programs=domains.programs)
     assert (

@@ -180,7 +180,8 @@ def follow(wallet: Any, event: str) -> None:
 
 
 PC_PAUSED = (
-    "The Wallet is unlocked, so PC commands and unsandboxed OpenCode are paused. Nothing was run."
+    "The Wallet is unlocked, so PC commands and coding on this PC are paused. Nothing was run. "
+    "Lock the Wallet to go on."
 )
 
 

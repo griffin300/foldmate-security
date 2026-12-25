@@ -1595,7 +1595,7 @@ def test_hello_session_mode_on_the_page_needs_the_passphrase_and_unlocks_only_wh
         "/api/wallet/hello", json={"enabled": True, "passphrase": PHRASE, "mode": "session"}, headers=headers
     )
     assert on.status_code == 200 and on.json()["hello"] is True and on.json()["hello_mode"] == "session"
-    status = test_client.get("/api/wallet").json()
+    status = test_client.get("/api/wallet?hello=1").json()  # Sign-in and recovery's own read (1.1.77): Windows is asked.
     assert status["hello_available"] is True and status["hello_made"] and status["hello_ready"] is False
     # Mode "session", Lock now: Hello isn't ready (the passphrase opens it next).
     test_client.post("/api/wallet/lock", json={}, headers=headers)

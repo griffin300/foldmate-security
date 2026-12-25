@@ -607,12 +607,68 @@ def test_a_denied_purchase_blocks_the_same_control_for_ten_minutes(host):
     out = press(host)
     decide(host, out["call_id"], approve=False)
     observe(host)
-    with pytest.raises(StateError, match="ten minutes") as again:
+    with pytest.raises(StateError, match="once they write again") as again:
         press(host)
     assert again.value.nothing_ran is True
     host.clock.now += 601
     observe(host)
     assert press(host)["status"] == "approval_required"
+
+
+def test_after_a_no_their_next_message_may_ask_again_at_once(host):
+    """"All right, buy it" was refused for ten minutes until 1.1.77 (the owner, 2026-12-22: any reply lifts a no)."""
+    arm(host)
+    observe(host)
+    decide(host, press(host)["call_id"], approve=False)
+    host.store.append(host.thread, "user", {"text": "all right, buy it"})
+    observe(host)
+    assert press(host)["status"] == "approval_required"
+
+
+# ---- Full access: only the purchase asks (1.1.77) ------------------------------------------------------
+def control(role: str, name: str, focused: bool = False) -> dict:
+    return {
+        "role": role, "name": name, "rect": [10, 500, 300, 520], "enabled": True, "focused": focused, "offscreen": False,
+        "password": False, "actions": ["press"],
+    }  # fmt: skip
+
+
+PLAIN = [
+    ("desktop_press", {"element": 8}, control("CheckBox", "Gift wrap"), None),
+    ("desktop_press", {"element": 8}, control("RadioButton", "Express delivery"), None),
+    ("desktop_press", {"element": 8}, control("Button", "Apply coupon"), None),
+    ("desktop_press", {"element": 8}, control("Button", "Gutschein einlösen"), None),
+    ("desktop_press", {"element": 8}, control("Link", "Terms"), None),
+    ("desktop_press", {"element": 8}, control("Button", "Play"), "videos.example"),
+    ("desktop_keys", {"keys": "space"}, control("CheckBox", "Gift wrap", True), None),
+    ("desktop_type", {"text": "videos.example\n"}, control("Edit", "Address and search bar", True), None),
+    ("desktop_type", {"text": "cats\n"}, control("Edit", "Search", True), "videos.example"),
+]
+ASKED = [
+    ("desktop_press", {"element": PAY}, control("Text", "Thanks"), None),
+    ("desktop_press", {"element": 8}, control("Button", "Continue"), None),
+    ("desktop_press", {"element": 8}, control("Button", ""), None),  # A button without a name may be the one.
+    ("desktop_press", {"element": PAY}, control("Text", "Thanks"), "pay.example"),
+    ("desktop_type", {"text": "Ada\n"}, control("Edit", "Name on the card", True), None),
+    ("desktop_keys", {"keys": "space"}, control("Button", "Pay now", True), None),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "extra", "site", "status"),
+    [(*row, "returned") for row in PLAIN] + [(*row, "approval_required") for row in ASKED],
+)
+def test_in_full_access_only_what_may_pay_asks_on_a_page_with_a_card(host, name, args, extra, site, status):
+    """Every press there had a card for half an hour, a box ticked or a video played in another tab included (the owner,
+    2026-12-05: "Payments and stuff are the only thing that should require popups in full access")."""
+    arm(host)
+    set_mode(host, "full")
+    host.helper.site = site or SHOP
+    page = [*page_elements(), extra]
+    host.helper.fresh = page
+    observe(host)
+    host.desktop.observed[host.thread]["elements"] = copy.deepcopy(page)
+    assert send(host, name, args)["status"] == status
 
 
 def test_the_switch_off_lets_an_under_limit_purchase_through_without_a_card(host):

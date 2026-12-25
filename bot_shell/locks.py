@@ -2,7 +2,7 @@
 password and hiding title and an option to require a password to unlock the app itself on startup
 off by default of course in settings").
 
-One lock password for both, set in Settings (Data & memory, Privacy):
+One lock password for both, set in App settings (Privacy & security):
 - A locked chat (``locked-chat:<thread>``): its title is hidden wherever the page lists chats, and
   nothing of it (its messages, its live view, its export, a message to it) is served until the
   password opens it; it stays open until Foldmate quits or the person locks it again.
@@ -54,7 +54,7 @@ import threading
 import time
 import unicodedata
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import unquote
 
@@ -176,6 +176,20 @@ VIEWS: weakref.WeakKeyDictionary[Store, Locks] = weakref.WeakKeyDictionary()
 # refuse the password's removal while something still needs it. Registered by the feature that owns it.
 CLOSERS: weakref.WeakKeyDictionary[Store, list[Callable[[], None]]] = weakref.WeakKeyDictionary()
 GUARDS: weakref.WeakKeyDictionary[Store, list[Callable[[], None]]] = weakref.WeakKeyDictionary()
+# 1.1.77: told each time chats may have closed on this PC, whatever closed them (Lock, Lock now, a folder, a companion, the
+# time or the switch option), so what is held in memory for a closed chat goes with it (image_artifacts.forget_closed).
+SHUT: weakref.WeakKeyDictionary[Store, list[Callable[[], None]]] = weakref.WeakKeyDictionary()
+
+
+def on_shut(store: Store, tell: Callable[[], None]) -> None:
+    SHUT.setdefault(store, []).append(tell)
+
+
+def shut_now(store: Store) -> None:
+    """Never under Locks.lock: a listener asks which chats are closed. One that fails never keeps a chat open."""
+    for tell in list(SHUT.get(store, ())):
+        with contextlib.suppress(Exception):
+            tell()
 
 
 class TooManyTries(StateError):
@@ -240,6 +254,7 @@ class Locks:
     def check(self, password: Any, *, recovery: bool = False) -> None:
         """The password (or the recovery code), or StateError; tries past FREE_TRIES wait longer
         each time."""
+        given = isinstance(password, str) and bool(password.strip() if recovery else password)
         with self.lock:
             now = self.clock()
             if now < self.waiting_until:
@@ -248,6 +263,11 @@ class Locks:
                     "locks.err_too_many_tries",
                     "Too many tries. Wait {seconds} seconds",
                     seconds=int(self.waiting_until - now) + 1,
+                )
+            # 1.1.77: an empty box is refused as before, but isn't a try at guessing: it never starts the wait.
+            if not given:
+                raise WrongPassword(
+                    "That recovery code isn't right" if recovery else "That password isn't right"
                 )
             # C3 review: the try counts (and its wait starts) before the slow check, under the lock, so tries made
             # at the same time can't all slip in before the first one's wait begins. A right one clears it.
@@ -298,6 +318,7 @@ class Locks:
         limit = saved["idle_minutes"] * 60
         with self.lock:
             now = self.clock()
+            before = len(self.opened) + len(self.opened_folders)
             for thread in [item for item in self.opened if now - self._seen_at(item, now) >= limit]:
                 self.opened.discard(thread)
                 self.seen.pop(thread, None)
@@ -313,6 +334,9 @@ class Locks:
                     if now - self._folder_at(item, now, mine.seen, mine.folder_seen) >= limit
                 }
                 mine.forget(threads, shelves)
+            closed = len(self.opened) + len(self.opened_folders) < before
+        if closed:
+            shut_now(self.store)
 
     def _seen_at(self, thread: str, now: float, seen: dict[str, Any] | None = None) -> float:
         seen = self.seen if seen is None else seen
@@ -343,6 +367,18 @@ class Locks:
         """A locked chat the password hasn't opened in this run: its own lock, or a locked folder
         above it that isn't open."""
         return self.gate(thread)[1]
+
+    def closed_among(self, threads: Iterable[str]) -> set[str]:
+        """1.1.77: chat_closed for a whole list, from one read of the profile: the chats of ``threads`` that are closed.
+        The chat list asks on every poll, and a locked folder can hold hundreds of chats."""
+        self.sweep()
+        covered = covering_all(self.store, threads)  # Read outside the lock, as gate() does.
+        with self.lock:
+            return {
+                thread
+                for thread, (own, above) in covered.items()
+                if (own and thread not in self.opened) or not above <= self.opened_folders
+            }
 
     def open_chat(self, thread: str, password: Any) -> None:
         """One password opens the chat's own lock and the locked folders above it. Opening counts
@@ -399,6 +435,7 @@ class Locks:
             for mine in self.devices.values():  # 1.1.68 (PHONECOMP): locked again on the PC, it closes on every phone.
                 mine.forget(set(), {COVER + bot})
             self.overtake(covered={COVER + bot})
+        shut_now(self.store)
 
     def opened_characters(self) -> set[str]:
         """The companions open in this run, after the idle sweep (review C3-2: every "is it open" answer sweeps)."""
@@ -437,6 +474,7 @@ class Locks:
             for mine in self.devices.values():  # 1.1.67 (PHONELOCK): locked again on the PC, it closes on every phone.
                 mine.forget({thread}, set())
             self.overtake(covered={thread})
+        shut_now(self.store)
 
     def opened_copy(self, source: str, copy: str) -> None:
         """1.1.67 (CH67-01): a branch or a duplicate of a locked chat open in this run (chat_web.copy_conversation
@@ -466,6 +504,7 @@ class Locks:
             for mine in self.devices.values():  # 1.1.67 (PHONELOCK): on every phone too.
                 mine.forget(threads, inside)
             self.overtake(covered=inside | threads)
+        shut_now(self.store)
 
     def close_all(self) -> None:
         with self.lock:
@@ -477,6 +516,7 @@ class Locks:
             self.overtake(every=True)
         for close in list(CLOSERS.get(self.store, ())):  # C3: open locked Imagine folders close too.
             close()
+        shut_now(self.store)
 
     # ---- a paired phone's own openings (1.1.67, PHONELOCK; see the module's notes) ----
     def device_state(self, device: str, thread: str, *, touch: bool = False) -> str:
@@ -695,6 +735,7 @@ class Locks:
             self.opened_folders -= leaving
             for folder in leaving:
                 self.folder_seen.pop(folder, None)
+        shut_now(self.store)
 
     def refusal(self, path: str, background: bool = False) -> tuple[str, str] | None:
         """What the HTTP middleware refuses this path with, as (code, message), or None. A request
@@ -714,7 +755,7 @@ class Locks:
         thread = found.group(1)
         is_locked, closed, above = self.gate(thread)
         if closed:
-            return "chat_locked", "This chat is locked. Type the lock password to open it."
+            return "chat_locked", "This chat is locked. Type the password for your chats to open it."
         if is_locked and not background:
             self.touch(thread, above)
         return None
@@ -785,12 +826,16 @@ def _recovery_ok(store: Store, code: Any) -> bool:
     return hmac.compare_digest(_hash(typed, salt), record["recovery"])
 
 
+def wrong_length() -> Exception:
+    return i18n.error(StateError, "locks.password_length", "Use {min} to {max} characters", min=MIN_CHARS, max=MAX_CHARS)
+
+
 def set_password(store: Store, new: Any, current: Any = None) -> str:
     """A new lock password (the current one first, when there is one); returns the new recovery
     code, shown once. Locked chats and the startup lock stay as they were."""
     new = clean(new)
     if not MIN_CHARS <= len(new) <= MAX_CHARS:
-        raise StateError(f"Use {MIN_CHARS} to {MAX_CHARS} characters")
+        raise wrong_length()
     record = _record(store)
     if record is not None and not verify(store, current):
         raise StateError("Type the current password first")
@@ -816,7 +861,7 @@ def recover(store: Store, code: Any, new: Any) -> str:
     """A forgotten password replaced with the recovery code; returns the next recovery code."""
     new = clean(new)
     if not MIN_CHARS <= len(new) <= MAX_CHARS:
-        raise StateError(f"Use {MIN_CHARS} to {MAX_CHARS} characters")
+        raise wrong_length()
     if not _recovery_ok(store, code):
         raise StateError("That recovery code isn't right")
     return _write(store, new, startup(store))
@@ -854,7 +899,7 @@ def set_startup(store: Store, value: Any) -> bool:
         raise StateError("Choose on or off")
     record = _record(store)
     if record is None:
-        raise StateError("Set a lock password first")
+        raise StateError("Set a password for your chats first")
     with store.db() as db:
         db.execute(
             "INSERT OR REPLACE INTO shell_meta VALUES (?,?)",
@@ -920,7 +965,9 @@ def _is_thread(value: Any) -> bool:
 def hide_titles(store: Store, rows: list[dict[str, Any]], key: str = "id") -> list[dict[str, Any]]:
     """Lists the page shows (storage, Trash): a closed locked chat's title reads as empty, with
     "locked" set, so the page writes "Locked chat"."""
-    shut = {thread for thread in locked_ids(store) if closed(store, thread)}
+    view = VIEWS.get(store)
+    asked = {row[key] for row in rows if isinstance(row, dict) and isinstance(row.get(key), str)}
+    shut = view.closed_among(asked) if view is not None else set(covering_all(store, asked))
     return [
         row | {"title": "", "locked": True}
         if isinstance(row, dict) and row.get(key) in shut
@@ -956,6 +1003,37 @@ def covering(store: Store, thread: str) -> tuple[bool, set[str]]:
         if owner in companions:
             above.add(COVER + owner)
     return own, above
+
+
+def covering_all(store: Store, threads: Iterable[str]) -> dict[str, tuple[bool, set[str]]]:
+    """covering() for many chats, only the locked ones: the locks, the folder tree and the chats' places are each read
+    once, however many chats there are."""
+    asked = set(threads)
+    if not asked:
+        return {}
+
+    def keys(db: Any, prefix: str, columns: str = "key") -> Any:  # A range, so the key's index is used.
+        return db.execute(
+            f"SELECT {columns} FROM shell_meta WHERE key >= ? AND key < ?", (prefix, prefix[:-1] + ";")  # noqa: S608 -- fixed column names
+        )
+
+    with store.db() as db:
+        own = {row[0][len(CHAT) :] for row in keys(db, CHAT)} & asked
+        shut, companions = locked_folder_ids(db), character_locked_ids(db)
+        above: dict[str, set[str]] = {}
+        if shut:
+            tree = folders.every(db)
+            places = {row[0][len(folders.MEMBER) :]: str(row[1]) for row in keys(db, folders.MEMBER, "key, value")}
+            for row in keys(db, trash.PREFIX):  # In Trash: the place its record keeps (member_of).
+                thread = row[0][len(trash.PREFIX) :]
+                if thread in asked and thread not in places and (place := member_of(db, thread)) is not None:
+                    places[thread] = place
+            covers = {place: {f for f in folders.chain(tree, place) if f in shut} for place in set(places.values())}
+            above = {t: set(covers[place]) for t, place in places.items() if t in asked and covers[place]}
+        for row in db.execute("SELECT id, bot_id FROM threads").fetchall() if companions else ():
+            if row[1] in companions and row[0] in asked:
+                above.setdefault(row[0], set()).add(COVER + str(row[1]))
+    return {thread: (thread in own, above.get(thread, set())) for thread in own | above.keys()}
 
 
 def character_locked_ids(db: Any) -> set[str]:
@@ -1011,7 +1089,7 @@ def shut_folders(store: Store, db: Any) -> set[str]:
     return shut
 
 
-OPEN_FIRST = "This folder is locked. Open it with its lock password first."
+OPEN_FIRST = "This folder is locked. Open it with the password for your chats first."
 
 
 def guard_inside(store: Store, db: Any, tree: list[dict[str, Any]], identifier: str) -> None:
@@ -1044,7 +1122,7 @@ def guard_assign(store: Store, db: Any, threads: list[str], folder: Any) -> None
 
 def lock_folder(store: Store, identifier: str) -> None:
     if not has_password(store):
-        raise StateError("Set a lock password first")
+        raise StateError("Set a password for your chats first")
     with store.db() as db:
         folders.space_of(db, identifier)  # A folder that exists.
         db.execute("INSERT OR REPLACE INTO shell_meta VALUES (?,?)", (FOLDER + identifier, "on"))
@@ -1080,40 +1158,40 @@ def folder_listing(store: Store) -> dict[str, list[dict[str, Any]]]:
 def own_ids(store: Store) -> set[str]:
     """The chats with a lock of their own (a folder's lock covers its chats, but is not theirs)."""
     with store.db() as db:
-        rows = db.execute(
-            "SELECT key FROM shell_meta WHERE key LIKE 'locked-chat:%' LIMIT 4096"
-        ).fetchall()
+        rows = db.execute("SELECT key FROM shell_meta WHERE key LIKE 'locked-chat:%'").fetchall()
     return {row[0][len(CHAT) :] for row in rows}
 
 
 def locked_ids(store: Store) -> set[str]:
     """Every locked chat: its own lock, or a locked folder above it (open or closed). A Trash
     record counts with the folder it came from."""
-    found = own_ids(store)
     with store.db() as db:
-        companions = character_locked_ids(db)
-        if companions:  # Every chat with a locked companion is locked with it.
-            marks = ",".join("?" * len(companions))
-            found |= {
-                row[0]
-                for row in db.execute(
-                    f"SELECT id FROM threads WHERE bot_id IN ({marks})", tuple(sorted(companions))  # noqa: S608 -- placeholders only; the ids are bound values
-                ).fetchall()
-            }
-        shut = locked_folder_ids(db)
-        if not shut:
-            return found
-        tree = folders.every(db)
-        inside = set().union(*(folders.within(tree, item) for item in shut))
-        rows = db.execute(
-            "SELECT key, value FROM shell_meta WHERE key LIKE 'folder:%' LIMIT 4096"
-        ).fetchall()
-        found |= {row[0][len(folders.MEMBER) :] for row in rows if row[1] in inside}
-        for row in db.execute(
-            "SELECT key FROM shell_meta WHERE key LIKE 'trash:%' LIMIT 4096"
-        ).fetchall():
-            if member_of(db, row[0][len(trash.PREFIX) :]) in inside:
-                found.add(row[0][len(trash.PREFIX) :])
+        return locked_in(db)
+
+
+def locked_in(db: Any) -> set[str]:
+    """``locked_ids`` of a database itself: a restore asks it of the backup and of what it made of it. Every row is read: past
+    4,096 chats in folders, a locked folder's were listed with their titles (1.1.77)."""
+    found = {row[0][len(CHAT) :] for row in db.execute("SELECT key FROM shell_meta WHERE key LIKE 'locked-chat:%'")}
+    companions = character_locked_ids(db)
+    if companions:  # Every chat with a locked companion is locked with it.
+        marks = ",".join("?" * len(companions))
+        found |= {
+            row[0]
+            for row in db.execute(
+                f"SELECT id FROM threads WHERE bot_id IN ({marks})", tuple(sorted(companions))  # noqa: S608 -- placeholders only; the ids are bound values
+            ).fetchall()
+        }
+    shut = locked_folder_ids(db)
+    if not shut:
+        return found
+    tree = folders.every(db)
+    inside = set().union(*(folders.within(tree, item) for item in shut))
+    rows = db.execute("SELECT key, value FROM shell_meta WHERE key LIKE 'folder:%'").fetchall()
+    found |= {row[0][len(folders.MEMBER) :] for row in rows if row[1] in inside}
+    for row in db.execute("SELECT key FROM shell_meta WHERE key LIKE 'trash:%'").fetchall():
+        if member_of(db, row[0][len(trash.PREFIX) :]) in inside:
+            found.add(row[0][len(trash.PREFIX) :])
     return found
 
 
@@ -1130,7 +1208,7 @@ def lock_character(store: Store, bot: str) -> None:
     """A companion's own lock (C3): it needs the lock password set, and its chats are locked with it.
     The route checks that the bot is a companion."""
     if not has_password(store):
-        raise StateError("Set a lock password first")
+        raise StateError("Set a password for your chats first")
     with store.db() as db:
         if db.execute("SELECT 1 FROM bots WHERE id=?", (bot,)).fetchone() is None:
             raise StateError("Unknown companion")
@@ -1407,13 +1485,13 @@ def refuse_closed_companion(store: Store, bot: Any) -> None:
         raise i18n.error(
             CompanionLocked,
             "locks.companion_locked",
-            "This companion is locked. Type the lock password to open it.",
+            "This companion is locked. Type the password for your chats to open it.",
         )
 
 
 def lock_chat(store: Store, thread: str) -> None:
     if not has_password(store):
-        raise StateError("Set a lock password first")
+        raise StateError("Set a password for your chats first")
     store.thread(thread)  # A chat that exists.
     with store.db() as db:
         db.execute("INSERT OR REPLACE INTO shell_meta VALUES (?,?)", (CHAT + thread, "on"))

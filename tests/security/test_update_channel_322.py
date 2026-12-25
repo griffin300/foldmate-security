@@ -500,7 +500,7 @@ async def test_the_host_believes_the_relay_only_as_far_as_its_checks(tmp_path):
     route.mock(return_value=respond(b"<html>upstream page</html>", 409))
     with pytest.raises(updates.UpdateError) as said:
         await transport.fetch("manifest.json", 65536)
-    assert str(said.value) == "The Tor relay refused the update request; nothing was retried."
+    assert str(said.value) == "The Tor relay refused the update request."
     assert all(call.request.url.host == "127.0.0.1" for call in respx.calls)
 
 

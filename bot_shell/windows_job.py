@@ -135,6 +135,18 @@ class WindowsJob:
         # run code in this bootstrap before it joins the job (security review 2026-10-01, M2).
         return [str(python), "-I", str(Path(__file__).resolve()), self.name, *command]
 
+    def hold(self, process: Any) -> None:
+        """Puts a process the caller just started in the job, by its own open handle (never its id), and makes sure it
+        is there. For a program that does nothing until the caller sends it its work (command_shell.py): one that acts
+        by itself starts through ``wrap``, which joins the job first. ``process``: subprocess's or asyncio's."""
+        transport = getattr(process, "_transport", None)
+        started = process if transport is None else transport.get_extra_info("subprocess")
+        handle = int(started._handle)
+        if not self.handle or not self.api.AssignProcessToJobObject(self.handle, handle):
+            raise RuntimeError("Cannot own the started process")
+        if not self.contains(handle):
+            raise RuntimeError("Cannot own the started process")
+
     def pids(self) -> set[int] | None:
         """The ids of the processes in the job now; None once it's closed, or if they can't be
         read. Batch 266b: whether a port's listener is the job's own."""
@@ -158,6 +170,14 @@ class WindowsJob:
         if not self.api.IsProcessInJob(process_handle, self.handle, ctypes.byref(belongs)):
             raise OSError("Native worker job membership could not be verified")
         return bool(belongs.value)
+
+    def release(self) -> None:
+        """Lets the job go without ending what is still in it: its limits are taken off first, so its programs run on by
+        themselves. If Windows refuses that, they end with the job, as ``close`` does."""
+        if self.handle:
+            none = ExtendedLimits()
+            self.api.SetInformationJobObject(self.handle, 9, ctypes.byref(none), ctypes.sizeof(none))
+        self.close()
 
     def close(self) -> None:
         if self.handle:

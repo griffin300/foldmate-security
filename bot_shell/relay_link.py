@@ -11,14 +11,21 @@ that can read the traffic; no new crypto anywhere. Only after those checks is a 
 to the private link's own listener (remote_access.LINK_PORT), recorded as this door with its device
 before its first byte, as lan_link records its own.
 
-Off by default, and dormant: no relay host is set anywhere, so a build never contacts anything. It
-connects only while ALL of these hold: the switch is on (Remote, "Through your Foldmate account"), the
-relay's host, this PC's account id and its device token are set (Remote > Advanced until accounts fill
-them; kept DPAPI-protected in relay-link.dpapi, as the same Wi-Fi link's keys are), local-only lockdown is
-off, Foldmate isn't locked (its startup password), and the private link is wanted with its loopback
-listener running (as the same Wi-Fi door, W555). Each phone also needs its own "relay" permission (off for
-every phone, like "lan") and the client certificate it enrolled for the same Wi-Fi link (one certificate
-serves both doors; POST /api/link/lan/enroll accepts a phone this door permits).
+Off by default, and dormant while accounts are closed: no relay host is set anywhere, so a build never
+contacts anything. It connects only while ALL of these hold: the switch is on (Remote, "Through your
+Foldmate account"), this PC is signed in to the account (foldmate_account.py gives the relay's host, this
+PC's id and a token, always a fresh one), local-only lockdown is off, Foldmate isn't locked (its startup
+password), and the private link is wanted with its loopback listener running (as the same Wi-Fi door,
+W555). A relay of one's own can be set by hand instead (Remote > Advanced: host, id and token, kept
+DPAPI-protected in relay-link.dpapi); the signed-in account goes first. Each phone also needs its own
+"relay" permission (turning the switch on gives it once to the phones paired over the private link:
+remote_access.relay_once) and the client certificate it enrolled for the same Wi-Fi link (one
+certificate serves both doors; POST /api/link/lan/enroll accepts a phone this door permits).
+
+Fast (1.1.77): a phone's stream would wait for this PC to dial its data socket (three round trips to the
+relay), so READY_QUIET are kept open ahead of time, READY_BUSY while a phone was here in the last
+BUSY_SECONDS (/v1/pc/ready; a relay without it answers 404 and is dialled as before). After a sleep or a
+change of network the dead sockets are dropped at once and the backoff starts again.
 
 - TLS over the WebSocket's bytes: ``ssl.MemoryBIO`` pairs and ``SSLContext.wrap_bio`` (an SSLObject), not
   a loopback socketpair. asyncio's own start_tls drives the same SSLObject over memory BIOs, so the TLS
@@ -30,7 +37,8 @@ serves both doors; POST /api/link/lan/enroll accepts a phone this door permits).
   no proxy, no compression, no User-Agent, the token in an Authorization header only. Control messages
   are small JSON text frames: the relay's {"t":"open","stream","phone"} and this PC's {"t":"ping"} every
   PING_SECONDS, answered by {"t":"pong"}; no pong for PONG_SECONDS means reconnect, with jittered
-  backoff 1 s, 2 s, 4 s ... up to 60 s.
+  backoff 1 s, 2 s, 4 s ... up to 60 s. A ready data socket's first frame is text, the same "open";
+  everything after it is the stream's bytes, as on /v1/pc/accept.
 - Host and Origin on this door are https://<pc id>.pc.relay.foldmate (remote_web's boundary), taken only
   from connections this door recorded; their session must be the certificate's device's.
 - Revoke, Remove, the phone's own Unpair or Sign out close the device's relay connections at once
@@ -42,8 +50,9 @@ serves both doors; POST /api/link/lan/enroll accepts a phone this door permits).
   together); a phone (the relay's account device id) with 10 failed handshakes in a minute is refused for
   a minute. The listener takes 32: a phone uses one door at a time, so Tor keeps room.
 - The screen view through the relay is Plus (draft 2): on this door only, every /api/screen/ route
-  answers 402 "needs_plus" unless plus() says the account has it. Entitlements don't exist yet, so it
-  says no for every account.
+  answers 402 "needs_plus" unless plus() says the account has it, and 402 "screen_data_used" once the
+  account used its plan's relay data for this month (read from the account server every DATA_SECONDS while
+  the screen is shown this way). Wi-Fi and Tor show the screen without either.
 - The phone's own account token comes from the phone's own sign-in; this PC never hands out its token
   (nor shows it again in Remote: only whether one is set).
 - Nothing is logged: not the host, a token, a stream, a handshake, a request or its content.
@@ -55,8 +64,10 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import os
 import random
 import re
+import socket as socket_module
 import ssl
 import sys
 import time
@@ -68,30 +79,25 @@ from typing import Any
 import websockets
 from fastapi import HTTPException, Request
 
-from bot_shell import lan_link, lockdown, locks
+from bot_shell import account_plan, foldmate_account, i18n, lan_link, lockdown, locks
 from bot_shell.lan_link import CHUNK, LOOPBACK, LanKeys, Near, tune
-from bot_shell.remote_access import RemoteStore
+from bot_shell.remote_access import RemoteStore, relay_once
 from bot_shell.secure_store import atomic_write, dpapi
-
-
-def account_live() -> bool:
-    """1.1.59 (the lead, before the noon release): Foldmate accounts aren't live yet, so the account connection is
-    neither shown nor connected until Foldmate Cloud is (app.model_hub.imagine_plans.FOLDMATE_CLOUD_LIVE, the one
-    switch for credits and accounts). FOLDMATE_ACCOUNT_DEV=1 shows it for development and its tests."""
-    import os  # noqa: PLC0415
-
-    from app.model_hub import imagine_plans  # noqa: PLC0415
-
-    return bool(imagine_plans.FOLDMATE_CLOUD_LIVE) or os.environ.get("FOLDMATE_ACCOUNT_DEV") == "1"
 from bot_shell.store import StateError
 
 CAPABILITY = "relay"  # remote_access.CAPABILITIES: the device may use this door.
 SUFFIX = ".pc.relay.foldmate"  # <pc id>.pc.relay.foldmate: a name the relay matches; never resolved.
 CONTROL_PATH = "/v1/pc/control"
 ACCEPT_PATH = "/v1/pc/accept/"
+READY_PATH = "/v1/pc/ready"
+READY_QUIET, READY_BUSY = 1, 4  # Data sockets kept open ahead of a phone's streams (the relay takes 4).
+BUSY_SECONDS = 600.0
+DATA_SECONDS = 60.0  # How old this month's relay data may be while the screen is shown.
+SLEPT_SECONDS = 20.0  # The watcher's half second took this long: the PC slept, and its sockets are dead.
+ROUTE_SECONDS = 5.0  # How often the PC's own address is looked at: another one is another network.
 PING = json.dumps({"t": "ping"}, separators=(",", ":"))
 PING_SECONDS = 25.0
-PONG_SECONDS = 60.0
+PONG_SECONDS = 40.0  # A pong is due at once after each ping; one missing this long is a dead socket.
 BACKOFF_FIRST = 1.0
 BACKOFF_MOST = 60.0
 OPEN_SECONDS = 10.0  # The relay's WebSocket handshake, TLS included.
@@ -117,12 +123,13 @@ IPV4 = re.compile(r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|
 TOKEN = re.compile(r"[\x21-\x7e]{16,512}")  # Printable ASCII, no space: a bearer token.
 HOST_LIMIT = 253 + 6
 # Why the door isn't connecting: fixed codes, for the phone and this PC's Remote tab.
-GATE = ("unsupported", "off", "setup", "lockdown", "app_locked", "link_off")
+GATE = ("unsupported", "off", "signed_out", "setup", "lockdown", "app_locked", "link_off")
 TRIES = ("connecting", "unreachable", "refused", "keys")  # While the gate is open.
 # GET /api/link/relay's why_not (draft 2): the gate's codes in the phone's five words.
 PHONE_WHY = {
     "unsupported": "off",
     "off": "off",
+    "signed_out": "no_account",
     "setup": "no_account",
     "lockdown": "lockdown",
     "app_locked": "off",  # Never seen: the phone app answers 423 to every route while Foldmate is locked.
@@ -131,10 +138,26 @@ PHONE_WHY = {
 SCREEN = "/api/screen/"  # The screen and screen-control routes (remote_screen.py, screen_audio.py).
 
 
+def account_live() -> bool:
+    """Accounts are open: the account connection is shown (foldmate_account.live, the one switch)."""
+    return foldmate_account.live()
+
+
 def plus() -> bool:
-    """Whether this PC's account has Plus: the screen view through the relay needs it (draft 2). Accounts
-    and their entitlements don't exist yet, so no account has it; the one place they'll be read."""
-    return False
+    """Whether this PC's plan shows the screen through the relay (draft 2; account_plan.py)."""
+    return account_plan.may(account_plan.RELAY_SCREEN)
+
+
+def own_address(peer: tuple[str, int] | None) -> str | None:
+    """The address this PC would reach the relay from now; None without a network, or before it was first connected. A
+    datagram socket pointed at the relay's address sends nothing: Windows only picks the route."""
+    if peer is None:
+        return None
+    family = socket_module.AF_INET6 if ":" in peer[0] else socket_module.AF_INET
+    with contextlib.suppress(OSError), socket_module.socket(family, socket_module.SOCK_DGRAM) as probe:
+        probe.connect(peer)
+        return str(probe.getsockname()[0])
+    return None
 
 
 class RelayError(OSError):
@@ -183,8 +206,8 @@ def device_token(value: Any) -> str:
 
 class RelaySettings:
     """The relay's host, this PC's account id and its device token, kept like the same Wi-Fi link's keys:
-    DPAPI-protected beside the profile (relay-link.dpapi). Until accounts exist, the person enters them
-    (Remote > Advanced); accounts will fill them later. Read once, when first needed: a PC that never
+    DPAPI-protected beside the profile (relay-link.dpapi). A relay of the person's own, entered by hand
+    (Remote > Advanced); a signed-in account needs none of it. Read once, when first needed: a PC that never
     uses the relay never reads it. An unreadable file is set aside, as nothing set."""
 
     def __init__(
@@ -240,6 +263,8 @@ def trusted() -> ssl.SSLContext:
     """The relay leg's TLS: the system's trust and the host's name checked, TLS 1.2 at least."""
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if foldmate_account._development() and (ca := os.environ.get("FOLDMATE_RELAY_CA")):
+        context.load_verify_locations(cafile=ca)  # A relay on this PC, for development only.
     return context
 
 
@@ -314,6 +339,15 @@ class RelayLink:
         self.failures: dict[str, list[float]] = {}
         self.opened: dict[str, list[float]] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
+        self.waiting: set[asyncio.Task[None]] = set()  # Ready data sockets, not yet a stream's.
+        self.ready_known = True  # False: this relay has no /v1/pc/ready.
+        self.visited = -1e9  # When a phone's stream last came.
+        self.using: tuple[str | None, str | None] | None = None  # The host and PC id now connected with.
+        self.hurry: asyncio.Event | None = None  # Try again now: the PC woke, or its network changed.
+        self.peer: tuple[str, int] | None = None  # The relay's address, as last connected.
+        self.data: dict[str, Any] | None = None  # GET /v1/relay's answer, and when it was read.
+        self.data_read = -1e9
+        self.data_task: asyncio.Task[None] | None = None
 
     def __repr__(self) -> str:
         return f"<RelayLink {'on' if self.online else 'off'}>"  # Never a host, a token or a stream.
@@ -328,7 +362,26 @@ class RelayLink:
             raise StateError("Choose the account connection on or off")
         with self.remote.lock:
             self.remote.data["relay_enabled"] = value
+            if value:
+                for device in self.remote.data["devices"].values():
+                    relay_once(device)
             self.remote.save()
+
+    # ---- the account, or a relay of one's own -------------------------------------------
+    def details(self) -> tuple[str | None, str | None]:
+        """(the relay's host, this PC's id there): the signed-in account's, else what was entered by hand."""
+        device = foldmate_account.device()
+        host = foldmate_account.relay()
+        if device and host and PC_ID.fullmatch(device):
+            return host, device
+        self.settings.ensure()
+        return (self.settings.host, self.settings.pc) if self.settings.complete else (None, None)
+
+    async def bearer(self) -> str | None:
+        """The token for the relay: the account's, always one that still holds, else the one entered by hand."""
+        if foldmate_account.device() and foldmate_account.relay():
+            return await foldmate_account.token()
+        return self.settings.token if self.settings.complete else None
 
     def link_on(self) -> bool:
         """The private link is wanted and its loopback listener runs (W555), as for the same Wi-Fi door."""
@@ -357,8 +410,8 @@ class RelayLink:
             return "unsupported"
         if not self.enabled:
             return "off"
-        if not self.settings.complete:
-            return "setup"
+        if self.details() == (None, None):
+            return "signed_out" if foldmate_account.relay() and not self.settings.host else "setup"
         if lockdown.active():
             return "lockdown"
         if self.app_locked():
@@ -369,7 +422,7 @@ class RelayLink:
 
     def door(self) -> str | None:
         """This door's Host while it may serve: <pc id>.pc.relay.foldmate."""
-        return f"{self.settings.pc}{SUFFIX}" if self.gate() is None else None
+        return f"{self.details()[1]}{SUFFIX}" if self.gate() is None else None
 
     # ---- devices ----------------------------------------------------------------------
     def permitted(self, device: dict[str, Any] | None) -> bool:
@@ -457,8 +510,8 @@ class RelayLink:
         return {
             "available": why is None,
             "why_not": why,
-            "host": self.settings.host if shown else None,
-            "pc": self.settings.pc if shown else None,
+            "host": self.details()[0] if shown else None,
+            "pc": self.details()[1] if shown else None,
             "spki_sha256": keys.pin if shown and keys is not None else None,
             "generation": keys.generation if shown and keys is not None else None,
             "enrolled": record is not None,
@@ -492,12 +545,37 @@ class RelayLink:
             return refusal(401, UNPAIRED, "unpaired")
         if not self.current(near.device, near.fingerprint):
             return refusal(403, "This phone may not connect through your account.", "not_permitted")
-        if request.url.path.startswith(SCREEN) and not plus():
-            # Draft 2: the screen view and its control through the relay are Plus.
-            return refusal(
-                402, "Seeing this computer's screen through your account needs Plus.", "needs_plus"
-            )
+        if request.url.path.startswith(SCREEN):
+            # Draft 2: the screen view and its control through the relay are Plus, up to the plan's data for the month.
+            if not plus():
+                return refusal(402, "Seeing this computer's screen through your account needs Plus.", "needs_plus")
+            self.read_data()
+            if self.data is not None and self.data["used_bytes"] >= self.data["screen_bytes"]:
+                return refusal(
+                    402, "This month's data for the screen through your account is used. Wi-Fi and Tor still show it.", "screen_data_used"
+                )
         return None
+
+    def read_data(self) -> None:
+        """Read the account's relay data again when it is old, beside the request that asked: it waits for nothing."""
+        if self.data_task is not None or self.clock() - self.data_read < DATA_SECONDS or not foldmate_account.device():
+            return
+        try:
+            self.data_task = asyncio.get_running_loop().create_task(self._read_data())
+        except RuntimeError:
+            return
+
+    async def _read_data(self) -> None:
+        try:
+            session = foldmate_account.session()
+            if session is not None:
+                found = await asyncio.to_thread(session.ask, "/v1/relay")
+                if all(type(found.get(name)) is int for name in ("screen_bytes", "used_bytes")):
+                    self.data = found
+        except (OSError, StateError):
+            pass  # Not reachable now: the relay itself counts too.
+        finally:
+            self.data_read, self.data_task = self.clock(), None
 
     def origins(self, near: Near) -> set[str]:
         """The Origins a POST on a relayed connection may carry: https://<pc id>.pc.relay.foldmate, with
@@ -519,18 +597,49 @@ class RelayLink:
             self.watcher = asyncio.ensure_future(self._watch())
 
     async def _watch(self) -> None:
+        # Told of a sign-in or sign-out at once; the tick would see it half a second later.
+        wake = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        forget = foldmate_account.on_change(lambda: loop.call_soon_threadsafe(wake.set))
+        self.hurry = asyncio.Event()
+        looked, address, last = self.clock(), None, self.wall()
         try:
             while self.enabled and self.gate() != "unsupported":
                 if self.gate() is None:
+                    if self.using is not None and self.using != self.details():
+                        await self.close_all()  # Another account, or another relay.
                     if self.controller is None or self.controller.done():
                         self.why = self.why or "connecting"
+                        self.using = self.details()
                         self.controller = asyncio.ensure_future(self._control())
                 else:
                     await self.close_all()
                 self.sweep()
-                await asyncio.sleep(TICK_SECONDS)
+                wake.clear()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(wake.wait(), TICK_SECONDS)
+                slept, last = self.wall() - last > SLEPT_SECONDS, self.wall()
+                if slept or self.clock() - looked >= ROUTE_SECONDS:
+                    before, address, looked = address, own_address(self.peer), self.clock()
+                    if slept or (before is not None and address is not None and address != before):
+                        self.moved()
+                    address = address or before  # Without a network for a while: what it was is kept.
         finally:
+            forget()
             await self.close_all()
+
+    def moved(self) -> None:
+        """The PC woke, or is on another network: its sockets to the relay are dead though nothing says so. Drop them, and
+        connect now instead of after the backoff."""
+        self.close_device(None)
+        self.drop_ready()
+        abort(self.control)
+        if self.hurry is not None:
+            self.hurry.set()
+
+    def drop_ready(self) -> None:
+        for task in list(self.waiting):
+            task.cancel()
 
     async def restart(self) -> None:
         """New settings: the control socket and every relayed connection close, and the watcher
@@ -545,7 +654,9 @@ class RelayLink:
         if controller is not None and controller is not asyncio.current_task():
             controller.cancel()
         abort(self.control)
-        self.control, self.online, self.why = None, False, None
+        self.control, self.online, self.why, self.using = None, False, None, None
+        self.data, self.data_read = None, -1e9
+        self.drop_ready()
         for task in list(self.streams):
             if task is not asyncio.current_task():
                 task.cancel()
@@ -622,23 +733,29 @@ class RelayLink:
         before anything is resolved or sent, and without the settings."""
         if lockdown.active():
             raise RelayError("Local-only lockdown is on.")
-        host, token = self.settings.host, self.settings.token
-        if not host or not token or not self.settings.complete:
+        host = self.details()[0]
+        token = await self.bearer()
+        if not host or not token or lockdown.active():
             raise RelayError("The account connection isn't set up.")
         if self.trusted is None:
             self.trusted = self.trust()
-        return await websockets.connect(
-            f"wss://{host}{path}",
-            ssl=self.trusted,
-            additional_headers={"Authorization": f"Bearer {token}"},
-            user_agent_header=None,
-            proxy=None,
-            compression=None,
-            open_timeout=OPEN_SECONDS,
-            ping_interval=None,
-            close_timeout=CLOSE_SECONDS,
-            max_size=limit,
-        )
+        try:
+            return await websockets.connect(
+                f"wss://{host}{path}",
+                ssl=self.trusted,
+                additional_headers={"Authorization": f"Bearer {token}"},
+                user_agent_header=None,
+                proxy=None,
+                compression=None,
+                open_timeout=OPEN_SECONDS,
+                ping_interval=None,
+                close_timeout=CLOSE_SECONDS,
+                max_size=limit,
+            )
+        except websockets.InvalidStatus as exc:
+            if exc.response.status_code == 401:
+                foldmate_account.refused(token)  # The account's own token: the next try brings a new one.
+            raise
 
     async def _context(self) -> ssl.SSLContext:
         """The inner TLS server's context: the same Wi-Fi door's (LanKeys.context), made again when the
@@ -676,6 +793,8 @@ class RelayLink:
                     self.why = "unreachable"
                 else:
                     self.control = socket
+                    with contextlib.suppress(Exception):
+                        self.peer = tuple(socket.remote_address[:2])
                     try:
                         healthy = await self._session(socket)
                     finally:
@@ -685,8 +804,65 @@ class RelayLink:
             if healthy:
                 backoff = BACKOFF_FIRST
                 self.why = "connecting"
-            await self.pause(self.jitter(backoff / 2, backoff))
-            backoff = min(backoff * 2, BACKOFF_MOST)
+            if await self._rest(self.jitter(backoff / 2, backoff)):
+                backoff = BACKOFF_FIRST
+            else:
+                backoff = min(backoff * 2, BACKOFF_MOST)
+
+    async def _rest(self, seconds: float) -> bool:
+        """The backoff's wait. True: cut short, the PC woke or its network changed."""
+        hurry = self.hurry
+        if hurry is None:
+            await self.pause(seconds)
+            return False
+        waiting = asyncio.ensure_future(self.pause(seconds))
+        hurried = asyncio.ensure_future(hurry.wait())
+        try:
+            await asyncio.wait({waiting, hurried}, return_when=asyncio.FIRST_COMPLETED)
+            return hurry.is_set()
+        finally:
+            hurry.clear()
+            for task in (waiting, hurried):
+                task.cancel()
+            await asyncio.gather(waiting, hurried, return_exceptions=True)
+
+    # ---- data sockets kept ready ----------------------------------------------------------
+    def keep_ready(self) -> None:
+        """As many data sockets open ahead as wanted now. Called when the relay answers, and when one was taken."""
+        if not self.ready_known or not self.online or self.gate() is not None:
+            return
+        wanted = READY_BUSY if self.clock() - self.visited < BUSY_SECONDS else READY_QUIET
+        for _ in range(wanted - len(self.waiting)):
+            task = asyncio.ensure_future(self._ready())
+            self.waiting.add(task)
+            task.add_done_callback(self.waiting.discard)
+
+    async def _ready(self) -> None:
+        """One data socket ahead of its stream: pinged while it waits, then it carries the stream the relay names on it."""
+        socket: Any = None
+        taken = False
+        try:
+            socket = await self._dial(READY_PATH, FRAME_LIMIT)
+            while True:
+                try:
+                    first = await asyncio.wait_for(socket.recv(), PING_SECONDS)
+                    break
+                except TimeoutError:
+                    pong = await socket.ping()
+                    await asyncio.wait_for(pong, PONG_SECONDS - PING_SECONDS if PONG_SECONDS > PING_SECONDS else PONG_SECONDS)
+            order = json.loads(first) if isinstance(first, str) else None
+            if isinstance(order, dict) and order.get("t") == "open":
+                self.waiting.discard(asyncio.current_task())  # Its place is free: another is opened below.
+                taken = self._open(order.get("stream"), order.get("phone"), socket)
+                self.keep_ready()
+        except websockets.InvalidStatus as exc:
+            if exc.response.status_code in (404, 405):
+                self.ready_known = False
+        except (OSError, TimeoutError, ValueError, websockets.WebSocketException):
+            pass  # The next pong or stream opens another.
+        finally:
+            if socket is not None and not taken:
+                abort(socket)
 
     async def _session(self, socket: Any) -> bool:
         """One control socket: a ping now and every PING_SECONDS, the relay's opens taken. Ends when it
@@ -720,17 +896,19 @@ class RelayLink:
                 if order.get("t") == "pong":
                     last, healthy = self.clock(), True
                     self.online, self.why = True, None
+                    self.keep_ready()
                 elif order.get("t") == "open":
                     self._open(order.get("stream"), order.get("phone"))
         except (websockets.ConnectionClosed, OSError):
             pass
         return healthy
 
-    def _open(self, stream: Any, phone: Any) -> None:
-        """The relay's "open": a data socket is dialled for it, unless the gate or a cap says no (the
-        relay then answers the phone 504)."""
+    def _open(self, stream: Any, phone: Any, socket: Any = None) -> bool:
+        """The relay's "open": a data socket is dialled for it (or ``socket``, one kept ready, is it), unless
+        the gate or a cap says no (the relay then answers the phone 504, or its stream ends). True: taken."""
         if not isinstance(stream, str) or not STREAM.fullmatch(stream):
-            return
+            return False
+        self.visited = self.clock()
         who = phone if isinstance(phone, str) and PHONE.fullmatch(phone) else ""
         if (
             self.gate() is not None
@@ -738,10 +916,12 @@ class RelayLink:
             or len(self.connections) >= TOTAL_CONNECTIONS
             or self._failing(who)
         ):
-            return
-        task = asyncio.ensure_future(self._stream(stream, who))
+            return False
+        task = asyncio.ensure_future(self._stream(stream, who, socket))
         self.streams.add(task)
         task.add_done_callback(self.streams.discard)
+        self.keep_ready()  # A phone is here: more than the quiet number.
+        return True
 
     # ---- one connection ---------------------------------------------------------------
     def _failing(self, who: str) -> bool:
@@ -769,19 +949,20 @@ class RelayLink:
         self.opened[device_id] = [*times, now]
         return True
 
-    async def _stream(self, stream: str, who: str) -> None:
+    async def _stream(self, stream: str, who: str, socket: Any = None) -> None:
         """One phone stream: its data socket, the inner TLS handshake on its bytes, the checks, then
         the loopback connection. Nothing reaches the listener before the checks pass."""
         if self.handshaking >= HANDSHAKES:
+            abort(socket)
             return
         self.handshaking += 1
-        socket: Any = None
         relayed: Relayed | None = None
         shook = False
         try:
             try:
                 context = await self._context()
-                socket = await self._dial(ACCEPT_PATH + stream, FRAME_LIMIT)
+                if socket is None:
+                    socket = await self._dial(ACCEPT_PATH + stream, FRAME_LIMIT)
                 incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
                 tls = context.wrap_bio(incoming, outgoing, server_side=True)
                 shook = True
@@ -960,6 +1141,8 @@ class RelayLink:
             "enabled": enabled,
             "state": state,
             "why_not": shown,
+            "account": bool(foldmate_account.device()),  # Signed in: nothing to enter by hand.
+            "managed": bool(foldmate_account.relay()) and not settings.host,  # The account knows the relay; the hand-entered details stay for one's own.
             "host": settings.host,
             "pc": settings.pc,
             "token_set": bool(settings.token),  # Never the token itself.
@@ -1028,7 +1211,11 @@ def install_desktop(app: Any, relay: RelayLink, *, authorize: Any, body: Any) ->
         if data["enabled"]:
             lockdown.refuse("phone")  # Local-only lockdown: nothing connects to the relay.
             if relay.gate() == "unsupported":
-                raise StateError("The account connection isn't available on this computer.")
+                raise i18n.error(
+                    StateError,
+                    "remote.relay_unsupported",
+                    "The account connection isn't available on this computer.",
+                )
         relay.set_enabled(data["enabled"])
         if data["enabled"]:
             relay.wake()

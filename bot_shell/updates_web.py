@@ -31,12 +31,13 @@ class Checker:
         self.lock = asyncio.Lock()
         self.task: asyncio.Task[None] | None = None
         self.last = 0.0
+        self.track: str | None = None  # The channel that check read (1.1.77).
         self.idle_task: asyncio.Task[None] | None = None  # "Restart when it finishes" (1.1.34).
 
-    async def check(self) -> dict[str, Any]:
+    async def check(self, *, background: bool = False) -> dict[str, Any]:
         async with self.lock:
-            self.last = time.monotonic()
-            return await self.updater.check()
+            self.last, self.track = time.monotonic(), self.updater.track()
+            return await self.updater.check(background=background)
 
     async def loop(self) -> None:
         await asyncio.sleep(FIRST_CHECK_SECONDS)
@@ -46,7 +47,7 @@ class Checker:
                 and not lockdown.active()  # Local-only lockdown: no check is tried.
             ):
                 with contextlib.suppress(Exception):  # A failed check is shown, never fatal.
-                    await self.check()
+                    await self.check(background=True)
             await asyncio.sleep(CHECK_SECONDS)
 
     def start(self) -> None:
@@ -133,8 +134,13 @@ def install(
     @app.post("/api/updates/check")
     async def update_check(request: Request) -> dict[str, Any]:
         authorize(request)
-        if time.monotonic() - checker.last < 10:
-            return checker.updater.view()  # A double click doesn't check twice.
+        updater = checker.updater
+        if time.monotonic() - checker.last < 10 and checker.track == updater.track():
+            return updater.view()  # A double click doesn't check twice; a changed channel does (1.1.77).
+        if updater.state.get("state") in {"downloading", "preparing"}:
+            if not updater.unwanted():
+                return updater.view()  # 1.1.77: the download holds the lock until it ends.
+            await updater.cancel()  # A beta, and beta updates were just turned off: the check below drops it.
         return await checker.check()
 
     @app.post("/api/updates/download")

@@ -67,11 +67,10 @@ def fixed(monkeypatch, room: dict[str, int]) -> None:
     monkeypatch.setattr(imagine_storage, "room", lambda path: room.get(path.rstrip("\\")))
 
 
-def test_a_folder_that_is_windows_an_app_a_link_or_a_whole_drive_is_refused(
+def test_a_folder_that_is_windows_an_app_or_a_link_is_refused(
     tmp_path, monkeypatch, plain_system
 ):
     assert imagine_storage.refusal(plain(tmp_path / "Windows" / "Imagine")) is not None
-    assert "whole drive" in imagine_storage.refusal(Path(tmp_path.anchor))
     own = tmp_path / "own"
     monkeypatch.setattr(models_folder, "own_folders", lambda: [own])
     assert "Foldmate's own data" in imagine_storage.refusal(plain(own / "models"))
@@ -158,6 +157,18 @@ def test_a_move_copies_the_store_and_the_pinned_models_saves_the_choice_and_dele
     assert not (old / "store.json").exists() and not (old / "_files").exists()
     assert not (old / "qwen-q4").exists()  # the empty folder is pruned; the models root stays
     assert "zimage" in world["make"](root=target).installed
+
+
+def test_a_whole_drive_gets_a_folder_of_its_own_on_it(tmp_path, world, plain_system, monkeypatch):
+    """1.1.77 (few safeguards): a drive kept for models was refused."""
+    service = service_of(tmp_path)
+    run_install(store_for(world, service), "zimage")
+    drive = plain(tmp_path / "M")
+    monkeypatch.setattr(models_folder, "whole_drive", lambda path: path == drive)
+    imagine_storage.start_move(service, profile_of(tmp_path), {"path": str(drive)})
+    assert wait_done(service)["state"] == "done"
+    assert service.models_dir == drive / imagine_storage.FOLDER_NAME
+    assert [entry.name for entry in drive.iterdir()] == [imagine_storage.FOLDER_NAME]
 
 
 def test_a_failed_save_keeps_the_old_copies_and_the_old_choice(
@@ -267,3 +278,14 @@ def test_the_status_view_says_where_the_models_are_and_what_is_there(tmp_path, w
     assert view["path"] == str(store.root) and view["chosen"] is False and view["available"] is True
     assert view["size"] >= world["files"]["zi"]["size"] and view["busy"] is False
     assert view["move"] is None and isinstance(view["free"], int)
+
+
+def test_a_drive_that_can_be_pulled_out_is_never_offered(monkeypatch):
+    """Windows calls a USB hard disk a fixed drive; the models would be gone with it."""
+    room = {"C:": 10, "D:": 500, "F:": 900}
+    monkeypatch.setattr(imagine_storage, "fixed_drives", lambda: list(room))
+    monkeypatch.setattr(imagine_storage, "room", lambda path: room[path[:2]])
+    monkeypatch.setattr(imagine_storage.sensors, "plugged_in", lambda letter: letter == "F")
+    assert imagine_storage.drive_offer(100, Path("C:/models"))["drive"] == "D:"
+    room["D:"] = 50
+    assert imagine_storage.drive_offer(100, Path("C:/models")) is None

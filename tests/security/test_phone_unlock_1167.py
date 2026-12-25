@@ -23,7 +23,7 @@ from tests.security.test_remote_access import ALL, Phone, pair
 from tests.security.test_remote_locks_532 import PASSWORD, ROUTES, call, finish, locked_phone
 
 WRONG = "wrong guess ZQX 1167"  # A wrong lock password, as a phone would type it.
-SAID = "This chat is locked. Type the lock password to open it on this phone."
+SAID = "This chat is locked. Type the password for your chats to open it on this phone."
 
 
 class Clock:

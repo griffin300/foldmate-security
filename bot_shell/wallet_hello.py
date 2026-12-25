@@ -47,7 +47,9 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 NAME = re.compile(r"Foldmate Wallet [0-9a-f]{12}")  # As wallet_slots.HELLO_NAME.
 ASK_SECONDS = 180  # Enrol and sign: a person is at Windows' prompt.
 QUICK_SECONDS = 30  # Whether Hello is set up; removing a key.
-AVAILABLE_TTL = 600.0  # How long "is Hello set up here" is remembered (the page asks often).
+AVAILABLE_TTL = 600.0  # How long "Hello is set up here" is remembered (the page asks often).
+# A "no", or no answer: only this long. The page says to set Hello up in Windows Settings and come back.
+ABSENT_TTL = 3.0
 MAX_OUTPUT = 16 * 1024
 MAX_CHALLENGE = 64  # Bytes (wallet.CHALLENGE_BYTES is 32).
 SIGNATURE_RANGE = (256, 1024)  # As wallet_slots.SIGNATURE_BYTES: RSA of 2048 to 8192 bits.
@@ -285,11 +287,11 @@ def unseal(key: bytes, text: Any) -> bytes:
 
 
 class Provider:
-    """Windows Hello on this PC. ``available`` is remembered for AVAILABLE_TTL seconds; the rest asks Windows each
-    time, and Windows asks the person."""
+    """Windows Hello on this PC. ``available`` is remembered (a yes for AVAILABLE_TTL seconds, a no for ABSENT_TTL);
+    the rest asks Windows each time, and Windows asks the person."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # Held while asking: one check at a time, and the next caller reads its answer.
         self._known: tuple[float, bool] | None = None
 
     @staticmethod
@@ -306,16 +308,16 @@ class Provider:
     def available(self) -> bool:
         """Whether Windows Hello is set up on this PC (a face, a fingerprint or a PIN). Never asks the person."""
         with self._lock:
-            now = time.monotonic()
-            if self._known is not None and now - self._known[0] < AVAILABLE_TTL:
-                return self._known[1]
-        try:
-            found = self._ask("available", timeout=QUICK_SECONDS).get("available") is True
-        except HelloError:
-            found = False
-        with self._lock:
+            if self._known is not None:
+                at, found = self._known
+                if time.monotonic() - at < (AVAILABLE_TTL if found else ABSENT_TTL):
+                    return found
+            try:
+                found = self._ask("available", timeout=QUICK_SECONDS).get("available") is True
+            except HelloError:
+                found = False
             self._known = (time.monotonic(), found)
-        return found
+            return found
 
     def enroll(self, name: str) -> bytes:
         """Makes (or replaces) this Wallet's Hello key and returns its public half (DER SubjectPublicKeyInfo)."""

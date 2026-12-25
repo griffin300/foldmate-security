@@ -353,7 +353,7 @@ def test_a_dropped_run_now_says_not_run_and_a_folder_event_is_never_queued(tmp_p
 
 def test_what_a_restore_does_to_every_lock_record_today(tmp_path):
     """Review 3 (R3-5) changed this assessment: the lock password's set comes back with the chats and companions it
-    locks (recovery_state.lock_records); a folder's lock never does, and the result says so. A companion's card,
+    locks (recovery_state.lock_records); a lock of a folder that is gone doesn't, and the result says so. A companion's card,
     portrait and voice come back as before, behind its lock."""
     from bot_shell import recovery_state
     from tests.security.test_bot_storage import state as bot_state
@@ -376,7 +376,7 @@ def test_what_a_restore_does_to_every_lock_record_today(tmp_path):
     keys = {row[0] for row in db.execute("SELECT key FROM shell_meta")}
     assert not [key for key in keys if key.startswith("locked-folder:")]  # Folder places aren't restored.
     assert {locks.KEY, locks.OPTIONS, locks.CHARACTER + companion, locks.CHAT + thread} <= keys
-    assert (counts["unlocked_chats"], counts["unlocked_companions"]) == (0, 0)  # That folder held no chat.
+    assert "unlocked_chats" not in counts and "unlocked_companions" not in counts  # That folder held no chat.
     assert characters.KEY + companion in keys and characters.CARD_KEY + companion in keys  # Its words come back.
     assert db.execute("SELECT COUNT(*) FROM threads WHERE id=?", (own,)).fetchone()[0] == 1
     db.close()

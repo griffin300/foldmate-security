@@ -177,7 +177,7 @@ class Counted(logging.Handler):
 class RelayServer:
     """The reference relay on 127.0.0.1:0, in its own thread and event loop."""
 
-    def __init__(self, folder: Path, caps: dict | None = None) -> None:
+    def __init__(self, folder: Path, caps: dict | None = None, account_server: dict | None = None) -> None:
         module = relay_module()
         cert, key, self.ca = relay_certificates(folder)
         self.config = {
@@ -210,6 +210,8 @@ class RelayServer:
             },
             "caps": caps or {},
         }
+        if account_server is not None:  # Accounts from the account server (1.1.77) in place of the config's.
+            self.config |= {"account_server": account_server, "accounts": {}}
         self.relay = module.Relay(self.config)
         self.piped: list[tuple[str, str, bytes]] = []
         self.relay.tap = lambda pc, way, data: self.piped.append((pc, way, bytes(data)))
@@ -1049,7 +1051,7 @@ def test_connect_without_the_phones_token_is_refused_before_the_pc_hears_of_it(r
         ready(client, h, server)
         opened: list = []
         real_open = h.relay._open
-        h.relay._open = lambda stream, phone: (opened.append(stream), real_open(stream, phone))[1]
+        h.relay._open = lambda stream, phone, *kept: (opened.append(stream), real_open(stream, phone, *kept))[1]
         server.piped.clear()
         h2 = H2Phone(server)
         try:
@@ -1450,6 +1452,7 @@ def test_a_missing_pong_reconnects_and_a_pong_resets_the_backoff(tmp_path, monke
     relay.keys.load()
     monkeypatch.setattr(relay_link, "PING_SECONDS", 0.05)
     monkeypatch.setattr(relay_link, "PONG_SECONDS", 0.3)
+    relay.ready_known = False  # The control socket alone (1.1.77 dials data sockets ahead too).
     sessions: list[list[str]] = []
 
     class Silent:

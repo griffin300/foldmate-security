@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import ctypes
+import errno
+import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -21,16 +23,15 @@ import time
 import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from ctypes import wintypes
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from bot_shell import i18n
+from bot_shell import i18n, user_lock
 from bot_shell.store import DEFERRED, StateError, Store
 
 MAGIC = b"PRM-BOT-STATE-1\x00"
@@ -51,13 +52,6 @@ class StorageQuotaError(StateError):
 
 class StorageWriteError(StateError):
     """An uncertain persistence failure; do not dispatch or replay actions."""
-
-
-class Blob(ctypes.Structure):
-    _fields_: ClassVar[list[tuple[str, Any]]] = [
-        ("size", wintypes.DWORD),
-        ("data", ctypes.POINTER(ctypes.c_ubyte)),
-    ]
 
 
 # macOS (Mac step 2, batch 294): one AES-256 wrapping key per user, kept as a generic password
@@ -147,43 +141,37 @@ def dpapi(data: bytes, *, decrypt: bool = False) -> bytes:
         return keychain_protect(data, decrypt=decrypt)
     if os.name != "nt":
         raise StateError("Production shell storage currently requires Windows user protection")
-    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    raw = ctypes.create_string_buffer(data)
-    source = Blob(len(data), ctypes.cast(raw, ctypes.POINTER(ctypes.c_ubyte)))
-    target = Blob()
-    function = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
-    function.argtypes = [
-        ctypes.POINTER(Blob),
-        ctypes.c_void_p,
-        ctypes.POINTER(Blob),
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(Blob),
-    ]
-    function.restype = wintypes.BOOL
-    kernel.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel.LocalFree.restype = ctypes.c_void_p
-    # UI_FORBIDDEN; explicitly NOT LOCAL_MACHINE, so protection is user-scoped.
-    if not function(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)):
+    changed = user_lock.protect(data, decrypt=decrypt)
+    if changed is None:
         raise StateError("Windows could not unlock Foldmate's storage")
-    try:
-        return ctypes.string_at(target.data, target.size)
-    finally:
-        kernel.LocalFree(target.data)
+    return changed
 
 
+# What a write that never finished (the power went, the process was ended) leaves beside its file: _write_replace's own
+# name, exactly. Only one from before this process is ever removed (sweep_unfinished): a newer one may be mid-write.
+UNFINISHED = r"\.[a-f0-9]{16}\.tmp"
+PROCESS_STARTED = time.time()
 # One writer per file at a time, so a retry below can't let an older write land last.
 _WRITING: dict[str, threading.Lock] = {}
 _WRITING_LOCK = threading.Lock()
+# How long a write waits between its tries while another program has the old file open (Windows refuses to replace it),
+# in seconds: a poller's read is over at once, a virus scan of a large file can take a moment. About 1.5 s in all, and
+# about 10 s for the profile itself (_PROFILES: each open EncryptedStore's file): once its save fails the message is
+# lost and nothing works before a restart, and it is the largest file, so scans and backup programs hold it longest.
+WRITE_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.4, 0.7)
+PROFILE_PAUSES = (*WRITE_PAUSES, 1.0, 1.5, 2.0, 2.0, 2.0)
+_PROFILES: set[str] = set()
+
+
+def file_key(path: Path) -> str:
+    return str(path.absolute()).lower()
 
 
 def atomic_write(path: Path, content: bytes) -> None:
     if path.is_symlink() or path.resolve() != path.absolute():
         raise StateError("Local state files cannot be redirected")
     with _WRITING_LOCK:
-        writing = _WRITING.setdefault(str(path.absolute()).lower(), threading.Lock())
+        writing = _WRITING.setdefault(file_key(path), threading.Lock())
     with writing:
         _write_replace(path, content)
 
@@ -195,19 +183,129 @@ def _write_replace(path: Path, content: bytes) -> None:
             out.write(content)
             out.flush()
             os.fsync(out.fileno())
-        for attempt, pause in enumerate((0.02, 0.05, 0.1, 0.2, 0.4, 0.7, 0)):
+        for pause in (*(PROFILE_PAUSES if file_key(path) in _PROFILES else WRITE_PAUSES), None):
             try:
                 os.replace(temporary, path)
                 break
-            except PermissionError:
-                # Windows refuses to replace a file another reader has open for a moment
-                # (more pollers read profiles now): wait briefly and try again.
-                # A virus scan of a large file can take a moment: about 1.5 s in all.
-                if attempt == 6:
+            except PermissionError:  # Held by another program; anything else, a full disk too, fails at once.
+                if pause is None:
                     raise
                 time.sleep(pause)
     finally:
-        temporary.unlink(missing_ok=True)
+        discard(temporary)
+
+
+UNREADABLE = ".unreadable"
+
+
+def set_aside(path: Path) -> None:
+    """A small state file that can't be read (empty, cut short or zeros after a power cut) counts as gone: it goes on as
+    ``<name>.unreadable``, the last one only. It costs what it held, and never the part of the app that reads it (1.1.77)."""
+    with contextlib.suppress(OSError):
+        os.replace(path, path.with_name(path.name + UNREADABLE))
+
+
+DPAPI_HEAD = bytes.fromhex("01000000d08c9ddf0115d1118c7a00c04fc297eb")  # Its version and Windows' own provider.
+SEAL_LEAST = 28  # A nonce and a tag: nothing sealed is shorter.
+
+
+def cut_short(sealed: bytes) -> bool:
+    """Whether a sealed file is what a power cut leaves: nothing, zeros (all of it or its end), or less than the lengths that
+    Windows wrote into it say. Anything else may be whole and sealed for another Windows user: that one is never moved."""
+    if len(sealed) < SEAL_LEAST or sealed.endswith(bytes(16)):
+        return True
+    if not sealed.startswith(DPAPI_HEAD):
+        return False
+    at = 44  # Version, provider, the master key's version and name, flags.
+    for before in (0, 8, 0, 8, 0, 0):  # Description, salt, two keys, data, signature; the cipher and the hash stand between.
+        at += before
+        if len(sealed) < at + 4:
+            return True
+        at += 4 + int.from_bytes(sealed[at : at + 4], "little")
+    return len(sealed) < at
+
+
+def read_sealed(path: Path, magic: bytes, unseal: Callable[..., bytes], limit: int) -> Any:
+    """The JSON in one of the small files sealed for this Windows user. None where there is none; one a power cut damaged is
+    set aside first. A whole one that can't be opened here (another Windows user's), one that holds something else, one that
+    another program holds, or that is too large to be one of these, stays where it is and is the caller's to refuse: counted
+    as gone, its keys would be lost to the person who can open it, and a deleted bot's would stay in it unseen."""
+    if not path.exists():
+        return None
+    if path.stat().st_size > limit:
+        raise ValueError("too large")
+    sealed = path.read_bytes()
+    try:
+        plain = unseal(sealed, decrypt=True)
+    except Exception:
+        if not cut_short(sealed):
+            raise
+        unseal(unseal(b"whole"), decrypt=True)  # Raises where nothing can be unsealed now: then the file isn't what is wrong.
+        set_aside(path)
+        return None
+    if not plain.startswith(magic):
+        raise ValueError("another file")
+    return json.loads(plain[len(magic) :])
+
+
+def write_synced(path: Path, content: bytes) -> None:
+    """A staged copy that is on the disk before it takes the real file's place: without that, a power cut right after the
+    rename leaves zeros under the real name."""
+    with path.open("wb") as out:
+        out.write(content)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def discard(temporary: Path) -> None:
+    """Remove a write's temporary. One another program has open for a moment is tried again, then left for the next
+    start's sweep: it never turns a saved file into a failure, nor hides why a save failed."""
+    for pause in (0.02, 0.1, 0.3, 0):
+        try:
+            temporary.unlink(missing_ok=True)
+            return
+        except OSError:
+            time.sleep(pause)
+
+
+def sweep_unfinished(folder: Path, names: str, since: float = 0) -> int:
+    """At a start: remove what earlier processes' unfinished writes left in this folder, for files of these names (a
+    pattern). A link, a folder, every other name and one written before ``since`` stay."""
+    gone = 0
+    with contextlib.suppress(OSError):
+        if folder.is_symlink() or folder.is_junction():
+            return 0
+        for entry in list(os.scandir(folder)):
+            with contextlib.suppress(OSError):  # Held by another program: the next start's.
+                if (
+                    re.fullmatch(f"(?:{names}){UNFINISHED}", entry.name)
+                    and entry.is_file(follow_symlinks=False)
+                    and since <= entry.stat(follow_symlinks=False).st_mtime < PROCESS_STARTED
+                ):
+                    os.unlink(entry.path)
+                    gone += 1
+    return gone
+
+
+# A finished copy's move into place: how long to wait before each further try, about 13 s in all.
+MOVE_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5, 2.5, 3.5, 4.0)
+
+
+def move_tries(source: Path, target: Path) -> Iterator[float]:
+    """Rename a finished file or folder into place, ending once it is there. Windows refuses while another program has a
+    file in it open, as an antivirus scan of a new file does for a moment (_write_replace, above): each refusal yields the
+    seconds to wait before the next try, so the caller waits its own way and can stop between two tries (nothing was moved
+    then). The last refusal is raised. Never over anything: Windows can refuse an existing target with the same error."""
+    for pause in (*MOVE_PAUSES, None):
+        try:
+            source.rename(target)
+            return
+        except PermissionError:
+            if os.path.lexists(target):
+                raise FileExistsError(errno.EEXIST, "Already there", str(target)) from None
+            if pause is None:
+                raise
+        yield pause
 
 
 def local_key(directory: Path) -> bytes:
@@ -229,7 +327,11 @@ def local_key(directory: Path) -> bytes:
 
 
 class EncryptedStore(Store):
+    opened_from_copy: float | None = None  # kept_copy.py: when the copy was written that this profile had to be opened from.
+    copy_replaced = ""  # And what was wrong with the file itself: "damaged" (put aside) or "gone".
+
     def __init__(self, path: Path, key: bytes) -> None:
+        _PROFILES.add(file_key(path))
         self.guard = threading.RLock()
         self._volatile_reads: weakref.WeakSet[Any] = weakref.WeakSet()
         self.cipher = AESGCM(key)
@@ -340,8 +442,10 @@ class EncryptedStore(Store):
         except BaseException as exc:
             self.poisoned = True
             if isinstance(exc, OSError | ValueError):
-                raise StorageWriteError(
-                    "Encrypted storage could not be saved. No action should be retried automatically. Check free disk space and access, then restart Foldmate; saved data was not reset."
+                raise i18n.error(
+                    StorageWriteError,
+                    "error.storage_save_failed",
+                    "Foldmate couldn't save to the disk. Check that the drive has free space, then restart Foldmate. What was saved before is still there.",
                 ) from None
             raise
 
@@ -457,7 +561,11 @@ class EncryptedStore(Store):
         outgoing: tuple[bytes, int] | None = None
         with self.guard:
             if self.poisoned:
-                raise StateError("Storage is unavailable; restart after checking disk access")
+                raise i18n.error(
+                    StateError,
+                    "error.storage_stopped",
+                    "Foldmate can't save any more because the disk refused a write. Check that the drive has free space, then restart Foldmate.",
+                )
             db = self.connection
             changed = db.total_changes
             schema = self.schema
@@ -482,8 +590,10 @@ class EncryptedStore(Store):
                 if body_finished:
                     self.poisoned = True
                     if isinstance(exc, sqlite3.Error):
-                        raise StorageWriteError(
-                            "The local commit could not be verified. Restart Foldmate and inspect saved results before retrying an action."
+                        raise i18n.error(
+                            StorageWriteError,
+                            "error.storage_unsure",
+                            "Foldmate couldn't confirm that the last change was saved. Restart Foldmate and check the last result before you repeat anything.",
                         ) from None
                 raise
             if (
@@ -552,20 +662,30 @@ class EncryptedStore(Store):
     def require_turn_space(self) -> None:
         state = self.storage_status()
         if state["near_limit"]:
-            raise StorageQuotaError(
-                "Chat storage is nearly full. Export/delete old conversations in Storage before starting another turn. Space is reserved for finishing already-running work; saved data was not reset."
+            raise i18n.error(
+                StorageQuotaError,
+                "error.storage_nearly_full",
+                "Chat storage is nearly full, so nothing new can start. Delete old conversations in Storage & cleanup or empty the Trash, then try again.",
             )
 
     def reclaim(self) -> dict[str, Any]:
         """Compact SQLite in RAM only; never VACUUM INTO a plaintext disk file."""
         with self.guard:
             if self.poisoned or self.connection.in_transaction:
-                raise StateError("Storage cannot be compacted during an active or failed write")
+                raise i18n.error(
+                    StateError,
+                    "error.storage_busy",
+                    "Foldmate is still saving. Try again in a moment; if this stays, restart Foldmate.",
+                )
             self.connection.execute("VACUUM")
             self.measure()
             snapshot = self.connection.serialize()
             if len(snapshot) > MAX_STATE:
-                raise StorageQuotaError("Saved chat data still exceeds its limit")
+                raise i18n.error(
+                    StorageQuotaError,
+                    "error.storage_still_full",
+                    "Your chats still take more room than Foldmate can keep. Delete more old conversations in Storage & cleanup, then try again.",
+                )
             try:
                 nonce = secrets.token_bytes(12)
                 self.sequence += 1
@@ -578,8 +698,10 @@ class EncryptedStore(Store):
             except OSError:
                 # VACUUM changes allocation, not logical records. The existing
                 # saved snapshot still contains the same committed data.
-                raise StorageWriteError(
-                    "Disk space could not be reclaimed. Saved conversations were not deleted by compaction; check disk space and access."
+                raise i18n.error(
+                    StorageWriteError,
+                    "error.storage_not_freed",
+                    "The space couldn't be freed. No conversation was deleted; check that the drive has free space, then try again.",
                 ) from None
         return self.storage_status()
 
@@ -589,7 +711,11 @@ class EncryptedStore(Store):
 
     def set_memory(self, bot_id: str, text: str, why: str = "edited") -> Path:
         if len(text.encode()) > 16000:
-            raise StateError("Bot memory exceeds its bound")
+            raise i18n.error(
+                StateError,
+                "error.memory_too_long",
+                "Bot memory holds 16 KB of text at most. Shorten it, then save again.",
+            )
         target = self.memory_file(bot_id)
         with self.db() as db:
             self._write_memory(db, bot_id, text, why)  # Its Undo history too (store.py).
@@ -600,8 +726,10 @@ class EncryptedStore(Store):
                 target, MAGIC + nonce + self.cipher.encrypt(nonce, text.encode(), bot_id.encode())
             )
         except OSError:
-            raise StorageWriteError(
-                "Bot memory is saved in encrypted chat state, but its encrypted mirror could not be updated. Check disk space and access."
+            raise i18n.error(
+                StorageWriteError,
+                "error.memory_copy_failed",
+                "Bot memory is saved, but its second copy couldn't be written. Check that the drive has free space, then save it again.",
             ) from None
         return target
 

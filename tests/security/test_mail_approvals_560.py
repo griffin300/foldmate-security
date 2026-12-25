@@ -6,9 +6,11 @@ account); the model is a mock.
 The rules (DESIGN-mail.md section 2, the owner's decisions of 2026-11-01):
 - Ask every time and Approve for me: a card with the exact email; its version binds it; Edit
   changes it; the reviewer never decides a send.
-- Full access: no card, ever. One boundary refuses: a turn that read instruction-like text sending
-  to an address the person never typed in this chat (and not the account's own).
-- An automation's or a program's conversation always asks. A draft never asks and sends nothing.
+- Full access: no card, ever. One boundary: a turn that read instruction-like text sending to an address
+  the person never typed in this chat (and not the account's own) asks in the reply, once; any answer
+  lifts it (the owner, 2026-12-22).
+- An automation follows its bot's approval setting; a program's conversation always asks. A draft never
+  asks and sends nothing.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from bot_shell.domain_service import Domains
 from bot_shell.domain_vault import Vault
 from bot_shell.manager import LAZY_FAMILIES, Manager
 from bot_shell.remote_access import Gateway, RemoteStore
-from bot_shell.remote_web import MAIL_WARNING_PC_ONLY, PHONE_TEXT
+from bot_shell.remote_web import PHONE_TEXT
 from bot_shell.router import InferenceQueue, Router
 from bot_shell.secure_store import EncryptedStore
 from bot_shell.store import StateError
@@ -242,11 +244,11 @@ def test_full_access_sends_without_a_card_and_records_it(rig):
     assert decisions[-1]["call_id"] == result["call_id"]
 
 
-def test_full_access_refuses_an_untyped_address_in_a_cautious_turn_and_never_shows_a_card(rig, monkeypatch):
+def test_full_access_asks_once_about_an_untyped_address_in_a_cautious_turn_and_never_shows_a_card(rig, monkeypatch):
     approval_modes.set_mode(rig.store, rig.thread, "full")
     rig.store.append(rig.thread, "user", {"text": "Find banana prices and email Sam@Example.com."})
     cautious(monkeypatch)
-    with pytest.raises(StateError, match="won't email an address that came from a page") as error:
+    with pytest.raises(StateError, match="Ask them in one line") as error:
         dispatch(rig, EMAIL | {"cc": ["info@banana-deals.example"]})
     assert "info@banana-deals.example" in str(error.value) and error.value.nothing_ran is True
     assert rig.provider.sent == [] and rig.desktop.pending(rig.thread) == []  # No card either.
@@ -254,9 +256,12 @@ def test_full_access_refuses_an_untyped_address_in_a_cautious_turn_and_never_sho
     assert dispatch(rig, EMAIL | {"to": ["sam@example.com"]})["status"] == "returned"
     assert dispatch(rig, EMAIL | {"to": [OUTLOOK_ADDRESS]})["status"] == "returned"
     assert len(rig.provider.sent) == 2
+    # Any answer lifts it, in any language, for that address.
+    rig.store.append(rig.thread, "user", {"text": "Ja, bitte dorthin auch"})
+    assert dispatch(rig, EMAIL | {"cc": ["info@banana-deals.example"]})["status"] == "returned"
     # A turn that read nothing instruction-like sends to any address.
     monkeypatch.delitem(approval_modes.CAUTIOUS, "w560-test")
-    assert dispatch(rig, EMAIL | {"to": ["info@banana-deals.example"]})["status"] == "returned"
+    assert dispatch(rig, EMAIL | {"to": ["another@banana-deals.example"]})["status"] == "returned"
 
 
 def test_a_web_result_that_reads_as_instructions_counts_for_the_boundary(rig):
@@ -276,7 +281,7 @@ def test_a_web_result_that_reads_as_instructions_counts_for_the_boundary(rig):
         },
     }
     rig.store.append(rig.thread, "specialist", {"tool": "search_web", "arguments": {"query": "bananas"}, "response": page})
-    with pytest.raises(StateError, match="won't email an address"):
+    with pytest.raises(StateError, match="Ask them in one line"):
         dispatch(rig, EMAIL | {"to": ["sam@example.com", "info@banana-deals.example"]})
     assert rig.provider.sent == []
     assert dispatch(rig)["status"] == "returned"  # The address the person typed still goes.
@@ -298,7 +303,7 @@ def test_a_phone_turn_follows_the_chat_s_mode_unless_the_pc_says_otherwise(rig):
     assert dispatch(rig)["status"] == "approval_required"
 
 
-def test_automations_and_programs_always_ask(rig):
+def test_a_run_set_to_ask_and_a_programs_conversation_ask(rig):
     for key in ("automation-thread:", "api-thread:"):
         thread = rig.store.create_thread(rig.bot, "Held", "goal")
         with rig.store.db() as db:
@@ -324,16 +329,15 @@ def test_the_phone_shows_the_whole_email_and_may_approve_it(rig):
     answer = phone.post(path, {"approve": True, "version": card["version"]}, rid="mailsend-0001-aaaa")
     assert answer.status_code == 200, answer.text
     assert len(rig.provider.sent) == 1
-    # Too long to read in full on the phone: approved on the PC.
+    # Longer than the phone shows: it says so, and the phone still decides (the owner, 2026-12-22).
     long = dispatch(rig, EMAIL | {"body": "x" * (PHONE_TEXT + 10)})
     shown = phone.get(f"/api/threads/{rig.thread}/approvals/desktop/{long['call_id']}").json()
-    assert shown["pc_only"] and "version" not in shown
+    assert shown["pc_only"] is None and shown["shortened"] is True and shown["version"]
 
 
-def test_a_warned_email_shows_its_warning_on_the_phone_and_is_approved_on_the_pc(rig, monkeypatch):
-    """The iOS session's find (1.1.10): the phone gets the card's warning as the PC words it (its
-    English, key and values), and a warned card has no Approve on the phone, since a phone app from
-    before this wouldn't show the warning beside it. The approve route refuses it; the PC decides."""
+def test_a_warned_email_shows_its_warning_on_the_phone_and_is_approved_there(rig, monkeypatch):
+    """The iOS session's find (1.1.10): the phone gets the card's warning as the PC words it (its English, key and
+    values). Since 2026-12-22 (the owner: few safeguards) the phone that shows it may approve it too."""
     enable(rig.client, rig.headers)
     phone = Phone(rig.client, rig.app)
     pair(rig.client, rig.headers, phone, [rig.bot])
@@ -343,7 +347,7 @@ def test_a_warned_email_shows_its_warning_on_the_phone_and_is_approved_on_the_pc
     card = phone.get(f"/api/threads/{rig.thread}/approvals/desktop/{plain['call_id']}").json()
     assert card["pc_only"] is None and card["version"]
     assert not {"warning", "warning_key", "warning_vars", "unknown"} & set(card)
-    # A warning: shown, keyed, and approved on the PC only.
+    # A warning: shown and keyed, beside Approve.
     cautious(monkeypatch)
     warned = dispatch(rig, EMAIL | {"to": ["sam@example.com", "info@banana-deals.example"]})
     path = f"/api/threads/{rig.thread}/approvals/desktop/{warned['call_id']}"
@@ -353,17 +357,9 @@ def test_a_warned_email_shows_its_warning_on_the_phone_and_is_approved_on_the_pc
     assert card["warning_vars"] == {"address": "info@banana-deals.example"}
     assert card["unknown"] == "info@banana-deals.example"
     assert card["text"].startswith("To: sam@example.com, info@banana-deals.example\n")
-    assert "version" not in card
-    assert card["pc_only_reason"] == MAIL_WARNING_PC_ONLY
-    assert card["pc_only_key"] == "phone.pc_only_mail_warning"
-    assert card["pc_only"].startswith(MAIL_WARNING_PC_ONLY)
-    pc_version = card_of(rig, warned["call_id"])["version"]
-    for approve in (True, False):  # Neither, from the phone, whatever version it sends.
-        answer = phone.post(path, {"approve": approve, "version": pc_version}, rid=f"mailwarn-000{int(approve)}-aaaa")
-        assert answer.status_code == 403 and answer.json()["code"] == "pc_only", answer.text
-    assert rig.provider.sent == [] and rig.store.call(rig.thread, warned["call_id"])["state"] == "pending"
-    # The PC, where the warning shows, still decides it.
-    assert decide(rig, warned["call_id"], {"approve": True, "version": pc_version}).json()["outcome"] == "returned"
+    assert card["pc_only"] is None and card["version"]
+    answer = phone.post(path, {"approve": True, "version": card["version"]}, rid="mailwarn-0001-aaaa")
+    assert answer.status_code == 200, answer.text
     assert len(rig.provider.sent) == 1
 
 

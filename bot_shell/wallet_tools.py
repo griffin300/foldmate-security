@@ -30,15 +30,16 @@ from bot_shell import (
     hidden_chars,
     i18n,
     room_records,
+    screen_rules,
     wallet_purchase,
     wallet_session,
     wallet_site,
     wallet_words,
 )
-from bot_shell.desktop_worker import own_title
+from bot_shell.desktop_worker import own_title, system_window
 from bot_shell.router import Tool
 from bot_shell.store import StateError, Store
-from bot_shell.wallet import LOCKED, WalletError
+from bot_shell.wallet import LIST_LIMIT, LOCKED, WalletError
 
 LIST = "wallet_list"
 FILL = "wallet_fill"
@@ -102,6 +103,13 @@ LIST_SECONDS = 600  # A listing approved once is allowed again for this long (as
 MAX_GRANTS = 64
 
 NO_ARGS = "wallet_list takes no arguments."
+# What the model's list says of an item (Wallet._entry); what only the person's own page shows stays out of it.
+LIST_KEYS = ("handle", "kind", "label", "shown", "bound_sites", "has_code")
+MORE_NO_PAGE = (
+    "More items are saved than this list shows. Look at the page first, then call wallet_list again: "
+    "the items for its site come first."
+)
+MORE_HERE = "More items are saved than this list shows. The items for this page's site come first."
 FILL_ARGS = "wallet_fill takes an element number, a handle and a field, and never a value."
 BAD_ELEMENT = "Choose an element number from the latest observation."
 BAD_HANDLE = "Choose a Wallet item from wallet_list."
@@ -343,6 +351,7 @@ class WalletTools:
         self.pages: dict[str, tuple[str, str]] = {}
         # The purchase guard (round 06, W5): armed windows, waiting presses, denials.
         self.purchases = wallet_purchase.Guard()
+        self.denied_under: dict[tuple[str, str], tuple[str, Any]] = {}  # The message a no was given under.
         # The host's purchase toast (web.py sets it): called with the conversation when a card waits.
         self.ping: Callable[[str], None] | None = None
         desktop.wallet_tools = self  # Desktop.review hands the wallet's own calls here.
@@ -426,7 +435,9 @@ class WalletTools:
         saved = self._look(thread)
         element = _element(saved, number)
         window = _window(saved)
-        if self.desktop.sensitive(window) is not None:  # Own, password manager, Windows Security.
+        # A password manager, Windows' own prompts, and Windows Security, which is used like Settings since 1.1.77.
+        shown = str(window.get("app") or ""), str(window.get("title") or "")
+        if self.desktop.sensitive(window) is not None or system_window(*shown) == "Windows Security":
             raise _refuse(WINDOW_REFUSED)
         # A secret never goes into Foldmate's own window (OWNWINDOW covers desktop control only).
         if own_title(str(window.get("app") or ""), str(window.get("title") or "")):
@@ -525,19 +536,26 @@ class WalletTools:
     async def run_list(self, thread: str, args: dict[str, Any]) -> dict[str, Any]:
         self._open()
         try:
-            rows = self.wallet.list_items()
+            rows = self.wallet.list_items(all_items=True)
         except WalletError as exc:
             raise _refuse(str(exc)) from None
         page = await self._page_or_none(thread)
         items = [
-            row
+            {key: row[key] for key in LIST_KEYS}
             | {
                 "bound_here": page is not None and wallet_site.bound_to(page, row["bound_sites"]),
             }
             for row in rows
         ]
+        # At most LIST_LIMIT, this site's first: an imported Wallet holds hundreds, and the login for the page may
+        # be any of them. The answer says when some were left out.
+        items.sort(key=lambda item: not item["bound_here"])
+        answer: dict[str, Any] = {"items": items[:LIST_LIMIT]}
+        if len(items) > LIST_LIMIT:
+            answer["more"] = len(items) - LIST_LIMIT
+            answer["note"] = MORE_NO_PAGE if page is None else MORE_HERE
         self.grant(thread)  # Approved (or allowed) once: listing needs no card again for a while.
-        return wallet_session.mask_tree({"items": items})
+        return wallet_session.mask_tree(answer)
 
     async def _page_or_none(self, thread: str) -> str | None:
         saved = self.desktop.observed.get(thread)
@@ -722,10 +740,34 @@ class WalletTools:
 
     @staticmethod
     def _purchase_press(name: str, args: dict[str, Any], element: dict | None) -> bool:
-        """A press that buys: its control says so, or it is a submit key or a typed newline."""
+        """A press that buys: its control says so, or it is a submit key or a typed newline. Not Enter in the browser's
+        bar, a search or a coupon box, nor a key on a control whose own name is of something else (1.1.77)."""
         if name in PRESS_CLICKS:
             return wallet_purchase.is_pay_label((element or {}).get("name"))
-        return WalletTools._gated(name, args)
+        if not WalletTools._gated(name, args) or screen_rules.own_enter(element):
+            return False
+        role, label = (element or {}).get("role"), (element or {}).get("name")
+        if role in {"Button", "SplitButton", "Link", "MenuItem"} and str(label or "").strip():
+            return wallet_purchase.is_pay_label(label)
+        space = name == "desktop_keys" and "space" in str(args.get("keys") or "").lower()
+        return not (space and role in {"CheckBox", "RadioButton", "Edit", "Document", "ComboBox"})
+
+    def _runs_plain(self, thread: str, name: str, args: dict[str, Any], element: dict | None, elements: list[Any], shop: bool) -> bool:
+        """In Full access: whether a press in an armed window that isn't the purchase runs without a card (the owner,
+        2026-12-05 and 12-22: payments are the only popups). On the shop's own page a button that has no name, or one a
+        form goes on with ("Submit", "Continue"), keeps it: the card is in that form."""
+        if approval_modes.mode(self.store, thread) != "full" or approval_modes.phone_turn(self.store, thread):
+            return False
+        if element is None and name in PRESS_CLICKS:
+            return False
+        if screen_rules.pays(element, elements) or wallet_purchase.is_pay_label((element or {}).get("name")):
+            return False
+        if not shop:
+            return name in PRESS_CLICKS or not screen_rules.pays_by_enter(element, elements)
+        if (element or {}).get("role") not in {"Button", "SplitButton"}:
+            return bool(str((element or {}).get("name") or "").strip())
+        label = screen_rules.words_of((element or {}).get("name"))
+        return bool(label) and screen_rules.GOES_ON.fullmatch(label) is None
 
     @staticmethod
     def _control(element: dict | None, name: str, args: dict[str, Any]) -> str:
@@ -870,7 +912,7 @@ class WalletTools:
                     control=control,
                     handle=arm.handle,
                     purchase=False,
-                    card=True,
+                    card=not self._runs_plain(thread, name, args, element, saved.get("elements") or [], shop=False),
                     minor=None,
                     currency=settings["currency"],
                     expires=self.purchases.clock.monotonic() + wallet_purchase.CARD_SECONDS,
@@ -880,13 +922,13 @@ class WalletTools:
             return
         fresh = await self._fresh(window)
         purchase = self._purchase_press(name, args, element)
-        minor = None
+        minor, assumed = None, False
         if purchase:
             rect = (element or {}).get("rect")
             if name in PRESS_CLICKS and self._unseen(fresh, element):
                 raise _refuse(wallet_purchase.CHANGED)
-            found = wallet_purchase.read_amount(fresh, rect, settings["currency"])
-            minor = found[0] if found else None
+            found = wallet_purchase.read_page_amount(fresh, rect, settings["currency"])
+            minor, _code, assumed = found or (None, "", False)
             if minor is not None:
                 refusal = wallet_purchase.limit_refusal(
                     self.wallet, minor, self.purchases.clock.wall()
@@ -894,15 +936,16 @@ class WalletTools:
                 if refusal is not None:
                     self._audit(arm.handle, "purchase", host, "limit_reached")
                     raise _refuse(refusal)
-            if self.purchases.denied(host, control):
+            if self.purchases.denied(host, control) and self.denied_under.get((host, control)) == (thread, self.desktop.newest_message(thread)):
                 raise _refuse(wallet_purchase.DENIED_RECENTLY)
             if self.purchases.waiting(thread):
                 raise _refuse(wallet_purchase.WAITING)
             if minor is None and not settings["purchase_check"]:
                 raise _refuse(wallet_purchase.AMOUNT_UNKNOWN_OFF)
-            card = not self._waived(thread, settings)
+            # A currency the page doesn't name (a bare "$" for a CAD Wallet) is the person's to confirm.
+            card = assumed or not self._waived(thread, settings)
         else:
-            card = True  # Any other press in an armed window asks, in every mode.
+            card = not self._runs_plain(thread, name, args, element, saved.get("elements") or [], shop=True)
         offer = wallet_purchase.Offer(
             host=host,
             control=control,
@@ -912,6 +955,7 @@ class WalletTools:
             minor=minor,
             currency=settings["currency"],
             expires=self.purchases.clock.monotonic() + wallet_purchase.CARD_SECONDS,
+            assumed=assumed,
         )
         self.purchases.put(wallet_purchase.offer_key(thread, name, args), offer)
         if purchase and card and self.ping is not None:
@@ -967,9 +1011,11 @@ class WalletTools:
             rect = (element or {}).get("rect")
             if name in PRESS_CLICKS and self._unseen(fresh, element):
                 raise _refuse(wallet_purchase.CHANGED)
-            found = wallet_purchase.read_amount(fresh, rect, offer.currency)
+            found = wallet_purchase.read_page_amount(fresh, rect, offer.currency)
             if (found[0] if found else None) != offer.minor:
                 raise _refuse(wallet_purchase.CHANGED)  # The page shows another amount now.
+            if found and found[2] and not offer.card:
+                raise _refuse(wallet_purchase.CHANGED)  # It no longer names the currency, and no card asked.
             minor = offer.minor if offer.minor is not None else offer.typed
             if minor is None:
                 raise _refuse(wallet_purchase.TYPE_AMOUNT)
@@ -1024,6 +1070,10 @@ class WalletTools:
         if offer is None or not offer.purchase:
             return
         self.purchases.deny(offer.host, offer.control)
+        # Until their next message: "all right, buy it" after a no was refused for ten minutes (1.1.77).
+        self.denied_under[(offer.host, offer.control)] = (thread, self.desktop.newest_message(thread))
+        while len(self.denied_under) > MAX_GRANTS:
+            self.denied_under.pop(next(iter(self.denied_under)))
         self._audit(offer.handle, "purchase", offer.host, "denied")
 
     def press_label(self, thread: str, name: str, args: dict[str, Any]) -> str | None:
@@ -1058,18 +1108,43 @@ class WalletTools:
         if not offer.purchase and offer.armed_host:
             return {
                 "kind": "press",
-                "summary": f"Press “{offer.control}” on {offer.host}, in a browser window where a "
-                f"card was filled on {offer.armed_host}",
-                "detail": "The card may still be in the other tab. Nothing is typed, and the press "
-                "runs only if you approve it here.",
+                **i18n.card(
+                    "summary",
+                    i18n.text(
+                        "wallet.press_other_tab",
+                        "Press “{control}” on {site}, in a browser window where a card was filled on {shop}",
+                    ),
+                    control=offer.control,
+                    site=offer.host,
+                    shop=offer.armed_host,
+                ),
+                **i18n.card(
+                    "detail",
+                    i18n.text(
+                        "wallet.press_other_tab_line",
+                        "The card may still be in the other tab. Nothing is typed, and the press runs only if you approve it here.",
+                    ),
+                ),
                 "purchase": {"merchant": offer.host, "control": offer.control},
             }
         if not offer.purchase:
             return {
                 "kind": "press",
-                "summary": f"Press “{offer.control}” on {offer.host}, where a card was filled",
-                "detail": "This page can buy something. Nothing is typed, and the press runs only "
-                "if you approve it here.",
+                **i18n.card(
+                    "summary",
+                    i18n.text(
+                        "wallet.press_armed", "Press “{control}” on {site}, where a card was filled"
+                    ),
+                    control=offer.control,
+                    site=offer.host,
+                ),
+                **i18n.card(
+                    "detail",
+                    i18n.text(
+                        "wallet.press_armed_line",
+                        "This page can buy something. Nothing is typed, and the press runs only if you approve it here.",
+                    ),
+                ),
                 "purchase": {"merchant": offer.host, "control": offer.control},
             }
         typed = offer.minor is None and offer.typed is not None
@@ -1088,7 +1163,13 @@ class WalletTools:
             "summary": f"Pay {offer.host}: “{offer.control}”"
             + (f", {shown}" if shown else ", amount to type"),
             "detail": (
-                ("You typed the amount." if typed else "The page shows this amount.")
+                (
+                    "You typed the amount."
+                    if typed
+                    else f"The page doesn't name its currency, so check that this is {offer.currency}."
+                    if offer.assumed
+                    else "The page shows this amount."
+                )
                 if shown
                 else "The page shows no clear amount: type it below before you approve."
             )

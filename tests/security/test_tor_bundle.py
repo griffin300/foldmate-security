@@ -11,6 +11,7 @@ import io
 import tarfile
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -219,20 +220,44 @@ async def test_leftovers_of_an_interrupted_attempt_are_swept(tmp_path, monkeypat
 
 @pytest.mark.skipif("macos" in tor_bundle.NAME, reason="A Mac pins its own bundle (test_mac_remote)")
 def test_the_real_pins_are_the_verified_release():
-    """Tor Expert Bundle 16.0.1 for Windows x86-64, from the Tor Project's GPG-signed checksum
+    """Tor Expert Bundle 16.0.4 for Windows x86-64, from the Tor Project's GPG-signed checksum
     list (Tor Browser Developers, EF6E 286D DA85 EA2A 4BA7 DE68 4E2C 6E87 9329 8290)."""
     assert tor_bundle.URLS == (
-        "https://dist.torproject.org/torbrowser/16.0.1/"
-        "tor-expert-bundle-windows-x86_64-16.0.1.tar.gz",
-        "https://archive.torproject.org/tor-package-archive/torbrowser/16.0.1/"
-        "tor-expert-bundle-windows-x86_64-16.0.1.tar.gz",
+        "https://dist.torproject.org/torbrowser/16.0.4/"
+        "tor-expert-bundle-windows-x86_64-16.0.4.tar.gz",
+        "https://archive.torproject.org/tor-package-archive/torbrowser/16.0.4/"
+        "tor-expert-bundle-windows-x86_64-16.0.4.tar.gz",
     )
-    assert tor_bundle.SIZE == 23_767_908
-    assert tor_bundle.SHA256 == "9eed3c3ff1fe43df034ce360196c9ec95472560d77ff55614d0cd5120edea27b"
+    assert tor_bundle.SIZE == 23_887_396
+    assert tor_bundle.SHA256 == "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9"
     assert tor_bundle.FILES is private_link.TOR_FILES
     assert private_link.TOR_FILES == {
-        "tor.exe": "da22856f95ee24f8ace4ad1ab04acbd818fd6c3042bc3cf8f1d7cc3fa3edcb2b"
+        "tor.exe": "67a4e82af0ff88e04d0cda06d185ce9f140001f182d485295f6e0442925abf43"
     }
+
+
+async def test_the_link_takes_foldmates_own_tor_without_a_download(tmp_path, monkeypatch):
+    """1.1.77: Foldmate ships the same tor.exe for its searches; a changed one is never copied."""
+    own = tmp_path / "tor-native" / "tor.exe"
+    own.parent.mkdir()
+    own.write_bytes(TOR_EXE)
+    monkeypatch.setattr(tor_bundle, "FILES", {"tor.exe": hashlib.sha256(TOR_EXE).hexdigest()})
+    monkeypatch.setattr(tor_bundle.native_web, "checked_tor", lambda root: own)
+    tor = tmp_path / "private-link" / "tor"
+    tor.mkdir(parents=True)
+    (tor / "tor.exe").write_bytes(b"an older one")
+    monkeypatch.setattr(tor_bundle.httpx, "AsyncClient", lambda **_: pytest.fail("downloaded"))
+    await tor_bundle.fetch(tor)
+    assert tor_bundle.installed(tor) and [p.name for p in tor.parent.iterdir()] == ["tor"]
+    own.write_bytes(TOR_EXE + b"!")
+    assert tor_bundle.shipped() is None
+
+
+def test_both_tor_pins_are_one_release():
+    """The private link's download and the folder Foldmate ships (scripts/build_tor_native.py)."""
+    build = (Path(__file__).resolve().parents[2] / "scripts" / "build_tor_native.py").read_text(encoding="utf-8")
+    assert f'TOR_VERSION = "{tor_bundle.VERSION}"' in build and tor_bundle.SHA256 in build
+    assert f"TOR_SIZE = {tor_bundle.SIZE}" in build
 
 
 def test_turning_the_link_on_fetches_tor_only_when_it_is_missing(linked, tmp_path, monkeypatch):  # noqa: F811

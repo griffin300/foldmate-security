@@ -103,7 +103,7 @@ def test_connector_routes_and_mail_read_as_words():
 def test_custom_form_states_the_real_route():
     page = (UI / "index.html").read_text(encoding="utf-8")
     assert (
-        "Foldmate reaches it directly, or through Tor when Private search (Tor) is on in the chat bar."
+        "Foldmate reaches it directly, or through Tor when Web research through Tor is on in the chat bar."
         in page
     )
     assert "Foldmate reaches it through Tor;" not in page

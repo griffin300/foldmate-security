@@ -52,14 +52,14 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from bot_shell import approval_modes, chat_thinking, i18n, locks, reasoning
+from bot_shell import approval_modes, chat_thinking, control_marks, i18n, locks, reasoning
 from bot_shell.remote_access import REQUEST_ID, RemoteError, RemoteStore, canonical
 from bot_shell.store import StateError
 
 # ---- the long poll ---------------------------------------------------------------------------
 WAIT_SECONDS = 25  # The longest wait; each one holds one of the link's 32 connections.
 WAIT_TICK = 1.0  # Locks, approvals, new events and revokes are seen within this.
-WAIT_COALESCE = 0.25  # At most this often while a reply streams.
+WAIT_COALESCE = 0.25  # At least this long between two reads for one device while a reply streams.
 THREAD_ID = re.compile(r"[a-f0-9]{32}")
 CURSOR = re.compile(r"[a-f0-9]{16}")
 # Ticks every second while a turn runs; the phone counts it itself (it never wakes a wait).
@@ -94,7 +94,9 @@ FAILURES = {
 # Why a running job was stopped: the job's code. None: the phone's own Stop.
 STOPS = {"stopped": None, "pc": "stopped_on_pc", "preempted": "preempted", "abandoned": "abandoned"}
 
-QUITTING = "Foldmate on the PC has quit or is quitting. Open it on the PC."
+QUITTING = i18n.fixed(
+    i18n.text("phone.pc_closing", "Foldmate on the PC has quit or is quitting. Open it on the PC.")
+)
 # Each refusal's key and plain English (an older phone shows the English for a code it doesn't
 # know): the catalog collects them (scripts/i18n_check.py).
 PC_BUSY = i18n.text(
@@ -536,7 +538,8 @@ def infer_request(data: dict[str, Any]) -> dict[str, Any]:
             and set(item) == {"role", "text", "tool_call_id"}
             and item["tool_call_id"] in asked
         ):
-            messages.append({"role": "tool", "tool_call_id": item["tool_call_id"], "content": text})
+            # What a tool of the phone's read can't end its own answer.
+            messages.append({"role": "tool", "tool_call_id": item["tool_call_id"], "content": control_marks.plain(text)})
         else:
             raise HTTPException(400, "Each message is the person's, the model's or a tool result")
     if messages[-1]["role"] not in {"user", "tool"}:
@@ -754,12 +757,14 @@ def install(
     open_now: Callable[[Request], JSONResponse | None],
 ) -> None:
     from bot_shell import phone_camera  # 1.1.21 (W731): "camera", the PC's photo request.
-    from bot_shell.remote_web import UNPAIRED
+    from bot_shell.remote_web import UNPAIRED, UPDATE_PC
 
     jobs: Jobs | None = getattr(ops, "remote_jobs", None)
     waiters: dict[str, Waiter] = {}
     # What this way in last sent each device, so an unchanged prefix comes as an append.
     sent: dict[str, dict[str, Any]] = {}
+    # 1.1.77: which chat each device's last read was of, and when it ended: a client that asks again at once is paced too.
+    paced: dict[str, tuple[str | None, float]] = {}
     host: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
 
     if jobs is not None:
@@ -793,8 +798,10 @@ def install(
                 waiter.event.set()
         if device_id is None:
             sent.clear()
+            paced.clear()
         else:
             sent.pop(device_id, None)
+            paced.pop(device_id, None)
         if jobs is not None:
             jobs.end_device(device_id)
 
@@ -870,7 +877,9 @@ def install(
         waiter = Waiter()
         waiters[key] = waiter
         deadline = time.monotonic() + seconds
-        last = 0.0
+        # A first read, or another chat's, is answered at once.
+        shown, ended_at = paced.get(key, (None, 0.0))
+        last = ended_at if cursor and shown == thread else 0.0
         try:
             while True:
                 if waiter.superseded:
@@ -885,7 +894,6 @@ def install(
                 pause = WAIT_COALESCE - (time.monotonic() - last)
                 if last and pause > 0:
                     await asyncio.sleep(pause)
-                last = time.monotonic()
                 began = time.perf_counter()
                 parts: dict[str, Any] = {}
                 if thread is not None:
@@ -911,6 +919,9 @@ def install(
                         parts["imagine"] = imagine_part
                 now = digest(steady(parts))
                 spent += time.perf_counter() - began
+                # From the read's end (1.1.77): counted from its start, reads longer than the pause ran back to back.
+                last = time.monotonic()
+                paced[key] = (thread, last)
                 if now != cursor:
                     answer = answered(key, cursor, now, thread, parts, job)
                 elif time.monotonic() >= deadline:
@@ -1137,7 +1148,7 @@ def install(
         started = time.perf_counter()
         found = device(request, "model_use")
         if jobs is None:
-            raise StateError("Update Foldmate on the PC to use this from the phone.")
+            raise StateError(UPDATE_PC)
         request_id = request.headers.get("x-request-id")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise RemoteError(400, "This phone request is missing its request ID", "request_id")
@@ -1161,7 +1172,8 @@ def install(
                 raise coded(409, "no_model", NO_MODEL)
             # Photos only for a model that sees, before any model work: the phone can resend
             # without them. Never another model: this route runs the PC's loaded one only.
-            if spec["images"] and not await sees():
+            see = getattr(ops, "camera_see", None)  # GOODSTART: a model that has Vision is loaded with it for them.
+            if spec["images"] and not await sees() and not (see is not None and await see()):
                 raise coded(409, "image_unsupported", IMAGE_UNSUPPORTED)
             from bot_shell.assist import ChosenView
             from bot_shell.context import ContextError

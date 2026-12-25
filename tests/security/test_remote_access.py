@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient
 from bot_shell.desktop_service import COMMAND, NAMES, Desktop
 from bot_shell.manager import Manager
 from bot_shell.remote_access import Gateway, RemoteStore, normalize_origin
-from bot_shell.remote_web import FILES, create_remote_app
+from bot_shell.remote_web import FILES, PHONE_TEXT, create_remote_app
 from bot_shell.router import InferenceQueue, Router
 from bot_shell.secure_store import EncryptedStore
 from bot_shell.store import StateError
@@ -1082,7 +1082,8 @@ def fake_operations(store, decided):
         recovery_busy=lambda: False,
         track=nullcontext,
         bots=lambda: [{"id": b, "name": b} for b in ("bot",)],
-        threads=lambda: [],
+        threads=lambda rows=None: [],
+        bot_threads=lambda bots: [],
         thread_data=lambda thread, after: {
             "busy": False,
             "coding_approvals": ["code1"],
@@ -1102,6 +1103,9 @@ def fake_operations(store, decided):
         browser_review=browser_review,
         browser_decide=browser_decide,
         domain_pending=lambda thread: ["dom1"],
+        domain_review=lambda thread, identifier: {
+            "connection": "Work notes", "endpoint": "https://notes.example.com/mcp", "tool": "create_note", "arguments": {"title": "Milk"},
+        },
         note=lambda thread, text: None,
     )
     return ops, review_action, coding_kind
@@ -1149,7 +1153,8 @@ def test_coding_and_browser_approvals_follow_the_same_binding(tmp_path):
             browser = (await http.get(f"/api/threads/{thread}/approvals/browser/ap1")).json()
             domain = (await http.get(f"/api/threads/{thread}/approvals/connection/dom1")).json()
             assert "browser-secret-token" not in json.dumps(browser)
-            assert domain["pc_only"] and "version" not in domain
+            # The owner, 2026-12-22: a service's card is answered on the phone too (it said "on the PC").
+            assert domain["pc_only"] is None and domain["version"] and '"title": "Milk"' in domain["text"]
             ok = await http.post(
                 f"/api/threads/{thread}/approvals/coding/code1",
                 content=json.dumps({"approve": True, "version": coding["version"]}),
@@ -1192,7 +1197,7 @@ def test_coding_and_browser_approvals_follow_the_same_binding(tmp_path):
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
             assert card["text"].startswith("{") and '"extra"' in card["text"]
             # Code-tab audit #3: an edit's diff reaches the phone from the bound record, its
-            # hidden characters named; one too long for the phone is approved on the PC.
+            # hidden characters named; of one too long for the phone it shows the start and says so (2026-12-22).
             coding_kind["content"] = [
                 {
                     "type": "diff",
@@ -1210,28 +1215,28 @@ def test_coding_and_browser_approvals_follow_the_same_binding(tmp_path):
             ]
             assert card["version"] and not card["pc_only"]
             coding_kind["content"] = [
-                {"type": "diff", "path": "/project/app.py", "oldText": "", "newText": "x" * 7000}
+                {"type": "diff", "path": "/project/app.py", "oldText": "", "newText": "x" * 70_000}
             ]
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
-            assert "too long to review" in card["pc_only"] and "version" not in card
+            assert card["pc_only"] is None and card["version"]
             assert "changes" not in card and card["shortened"] is True  # Shown as written.
-            # The lead's review: a file the phone can't show is never approved there, and the
-            # size counts hidden characters as named (1,000 marks are about 10,000 characters).
+            # A file the phone can't show is said on the card, and the size counts hidden characters
+            # as named (10,000 marks are about 80,000 characters).
             coding_kind["content"] = [
                 {"type": "diff", "path": "/project/app.py", "oldText": "a", "newText": "b"},
                 {"type": "diff", "path": 7, "oldText": "a", "newText": "b"},
             ]
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
-            assert card["pc_only"] and "changes" not in card and "version" not in card
-            hidden = chr(0x202E) * 1000
+            assert card["shortened"] is True and "changes" not in card and card["version"]
+            hidden = chr(0x202E) * 10_000
             coding_kind["content"] = [
                 {"type": "diff", "path": "/project/app.py", "oldText": "", "newText": hidden}
             ]
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
-            assert "too long to review" in card["pc_only"] and "changes" not in card
+            assert card["shortened"] is True and "changes" not in card and card["version"]
             coding_kind.pop("content")
             # Inspector, deploy 85: a command shows whole, every line, outside the folded JSON;
-            # hidden characters are escaped, and one too long for the phone goes to the PC.
+            # hidden characters are escaped, and one too long for the phone shows its start.
             coding_kind["value"] = "execute"
             coding_kind["raw"] = {"command": "npm test\nrm -rf src"}
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
@@ -1242,9 +1247,9 @@ def test_coding_and_browser_approvals_follow_the_same_binding(tmp_path):
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
             assert all(f"⟦U+{c}⟧" in card["command"] for c in ("202E", "2060", "061C"))
             assert not set(map(chr, (0x202E, 0x2060, 0x061C, 7))) & set(card["command"])
-            coding_kind["raw"] = {"command": "x" * 7000}
+            coding_kind["raw"] = {"command": "x" * 70_000}
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
-            assert "too long to review" in card["pc_only"] and "version" not in card
+            assert card["shortened"] is True and card["version"] and len(card["command"]) == PHONE_TEXT
             coding_kind.pop("raw")
             coding_kind["value"] = "delete"
             card = (await http.get(f"/api/threads/{thread}/approvals/coding/code1")).json()
@@ -1312,9 +1317,9 @@ def test_a_paired_phone_approves_a_native_card_with_its_exact_text(tmp_path):
     store.close()
 
 
-def test_a_long_action_stays_on_the_pc_and_a_programs_card_is_approvable(tmp_path):
-    """2026-10-01: the phone shows 6,000 characters of an action; anything longer is decided at the PC,
-    where the whole of it can be read. 1.1.10: a conversation a program started is no longer a reason
+def test_a_long_action_and_a_programs_card_are_approvable(tmp_path):
+    """The owner, 2026-12-22 (few safeguards): of a very long action the phone shows the start, says so, and may decide
+    it (it went to the PC past 6,000 characters). 1.1.10: a conversation a program started is no longer a reason
     on its own: its cards are approvable on the phone like the others."""
     from bot_shell.native_chat import MARK
 
@@ -1348,10 +1353,10 @@ def test_a_long_action_stays_on_the_pc_and_a_programs_card_is_approvable(tmp_pat
             path = f"/api/threads/{thread}/approvals/coding/code1"
             card = (await http.get(path)).json()
             assert card["pc_only"] is None and "version" in card  # Short: the phone may decide.
-            coding_kind["raw"] = {"path": "app.py", "content": "x" * 7000}
+            coding_kind["raw"] = {"path": "app.py", "content": "x" * 70_000}
             card = (await http.get(path)).json()
-            assert "too long to review" in card["pc_only"] and "version" not in card
-            assert len(card["text"]) <= 6000
+            assert card["pc_only"] is None and "version" in card and card["shortened"] is True
+            assert len(card["text"]) == PHONE_TEXT
             coding_kind.pop("raw")
             with store.db() as db:
                 db.execute("INSERT INTO shell_meta VALUES (?,?)", (MARK + thread, "{}"))

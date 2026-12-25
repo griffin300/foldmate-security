@@ -45,10 +45,13 @@ def test_direct_is_the_default_and_only_the_web_tools_change(store):
     assert research_route.tor_on(store) is False
     for tool in ("search_web", "deep_research", "read_url", "read_urls", "browser_open"):
         assert research_route.route_for(store, tool) == "direct", tool
-    for tool in ("browser_navigate", "browser_observe", "search_status", "anything"):
-        assert research_route.route_for(store, tool) == "tor", tool  # The session keeps the route it opened on.
+    for tool in ("browser_navigate", "browser_observe"):  # 1.1.77: a session's steps need what its open needed.
+        assert research_route.route_for(store, tool) == "direct", tool
+    for tool in ("search_status", "anything"):
+        assert research_route.route_for(store, tool) == "tor", tool
     research_route.set_tor(store, True)
-    assert research_route.route_for(store, "search_web") == "tor"
+    for tool in ("search_web", "browser_navigate", "browser_observe"):
+        assert research_route.route_for(store, tool) == "tor", tool
 
 
 @pytest.mark.parametrize("saved", ['{"tor": "no"}', '{"tor": 0}', "[]", "not json", '{"x": 1}'])
@@ -153,7 +156,7 @@ async def test_a_direct_session_still_needs_strict_mode(monkeypatch):
 async def test_the_router_asks_for_the_persons_route_per_tool(store, monkeypatch):
     routes: list[tuple[str, str]] = []
 
-    def private_session(route="tor"):
+    def private_session(route="tor", extra=None, *, tool=None):
         @asynccontextmanager
         async def opened():
             class Session:

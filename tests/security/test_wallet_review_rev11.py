@@ -137,7 +137,9 @@ def test_the_probe_tab_switch_no_longer_disarms_and_pay_is_still_checked(host):
     set_mode(host, "full")
     host.helper.site = OTHER
     observe(host)
-    out = press(host, element=EDIT_CART)
+    assert press(host, element=EDIT_CART)["status"] == "returned"  # 1.1.77 (the owner, 2026-12-22): it can't pay.
+    observe(host)
+    out = press(host)
     assert out["status"] == "approval_required"  # A card, even in Full access.
     card = review(host, out["call_id"])
     assert card["kind"] == "press" and card["purchase"]["merchant"] == OTHER
@@ -158,8 +160,7 @@ def test_back_in_the_shops_tab_pay_gets_its_purchase_card_in_full_access(host):
     set_mode(host, "full")
     host.helper.site = OTHER
     observe(host)
-    other = press(host, element=EDIT_CART)
-    assert decide(host, other["call_id"])["status"] == "returned"  # Approved: it runs.
+    assert press(host, element=EDIT_CART)["status"] == "returned"  # 1.1.77: no card for what can't pay.
     assert len(host.helper.presses()) == 1
     assert host.tools.purchases.armed(CHROME) is not None  # Not a purchase: the arm stays.
     host.helper.site = SHOP
@@ -179,7 +180,7 @@ def test_an_other_tab_card_approved_after_the_tab_changed_back_runs_nothing(host
     set_mode(host, "full")
     host.helper.site = OTHER
     observe(host)
-    out = press(host, element=EDIT_CART)
+    out = press(host)
     host.helper.site = SHOP  # Back in the shop's tab while the card waited.
     assert decide(host, out["call_id"])["status"] == "rejected"
     assert host.helper.presses() == []
@@ -279,8 +280,8 @@ def test_a_window_handle_now_used_by_another_program_is_not_armed(host):
 
 # ---- Final review (2026-10-28): a click by picture in a window holding a card --------------------
 def test_a_click_by_picture_is_refused_while_a_card_window_is_open(host):
-    """desktop_visual has no control name and no limits, and its point can land in any window on
-    the monitor: while a window the Wallet armed is in the look, it's refused before any card."""
+    """desktop_visual has no control name and no limits: in the window the Wallet armed, it's refused before any card.
+    Not in another one (1.1.77; the owner, 2026-12-22), nor past the arm's time: the helper masks that page itself."""
     from bot_shell.desktop_service import CARD_WINDOW_VISUAL_REFUSAL
 
     observe(host)
@@ -292,8 +293,13 @@ def test_a_click_by_picture_is_refused_while_a_card_window_is_open(host):
         host.desktop.validate(host.thread, "desktop_visual", args)
     assert str(refused.value) == CARD_WINDOW_VISUAL_REFUSAL
     assert getattr(refused.value, "nothing_ran", False) is True
+    observe(host, target=112)
+    assert host.desktop.card_in_browser(host.thread, "desktop_visual", args) is False  # A game in another window.
+    observe(host)
+    assert host.desktop.card_in_browser(host.thread, "desktop_visual", args) is True
     later(host, ARM_SECONDS + 60)  # Past the arm's time the card may still be in the form.
     assert host.desktop.card_window_open(host.thread) is True
+    assert host.desktop.card_in_browser(host.thread, "desktop_visual", args) is False
     # Another window in the look (the browser closed): no longer refused for the card.
     observe(host, target=222, windows=[dict(CHROME, hwnd=222, pid=4242)])
     assert host.desktop.card_window_open(host.thread) is False

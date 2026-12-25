@@ -33,6 +33,9 @@ from bot_shell import (
     characters,
     chat_archive,
     chat_web,
+    code_bounds,
+    command_view,
+    companion_cards,
     companion_guard,
     companion_ledger,
     documents,
@@ -54,18 +57,27 @@ from bot_shell import (
     phone_voice,
     pro,
     pro_rooms,
+    read_views,
+    ranges,
+    refusals,
+    remote_access,
     research_route,
     room_records,
+    skills,
     temporary_chats,
     tor_bundle,
     workspaces,
+    zero_retention,
 )
+from bot_shell.documents import MAX_PER_MESSAGE, MAX_UPLOAD
 from bot_shell.image_artifacts import UPLOAD_IMAGE_BYTES, UPLOAD_SIDE, identity
+from bot_shell.lazy_routes import LazyAPIRoute
 from bot_shell.message_queue import MessageQueue
 from bot_shell.remote_access import (
     CLAIM_SECONDS,
     KEEP_ALIVE_SECONDS,
     LABELS,
+    LAN_OFF,
     LINK_CONCURRENCY,
     LINK_PORT,
     ONION,
@@ -75,9 +87,11 @@ from bot_shell.remote_access import (
     RemoteError,
     RemoteStore,
     canonical,
+    not_permitted,
     usable_bots,
 )
 from bot_shell.store import StateError
+from bot_shell.voice_natural_web import spoken_answer, while_heard
 
 ASSETS = Path(__file__).parent / "ui"
 COOKIE = "__Host-lb_remote"
@@ -98,7 +112,7 @@ UPLOADS = {
     # too low"): a photo as the PC's own image store takes it (image_artifacts: a PNG up to 4096 px on its longest side
     # and UPLOAD_IMAGE_BYTES, 32 MB), not 2 MB, which held a phone photo's PNG to about a megapixel.
     "image": ("image/png", 32 * 1024 * 1024 + 65536),
-    "document": ("application/octet-stream", 16 * 1024 * 1024 + 65536),
+    "document": ("application/octet-stream", MAX_UPLOAD + 65536),
 }
 UPLOAD_PATH = re.compile(r"/api/threads/[a-f0-9]{32}/uploads")
 CHARACTER_PICTURE_PATH = re.compile(r"/api/characters/[a-f0-9]{32}/picture")  # 1.1.23: a portrait's bytes.
@@ -127,8 +141,9 @@ KEPT_HEADERS = {name: value for name, value in HEADERS.items() if name != "Conne
 }
 CLAIM_OWNER = "claim:"  # Gateway.keep's owner for a claim's connection; device ids are hex.
 # C3: Keep the private link on heals a link a failure turned off: tries after these many seconds
-# (from the failure, or the previous try), at most this many in a row; a start that then stays on
-# and published for STEADY_SECONDS resets the count.
+# (from the failure, or the previous try), then one after each last wait (1.1.77: it gave up for good after
+# these, so an outage longer than about half an hour locked the phone out until someone was at the PC); a start
+# that then stays on and published for LINK_STEADY_SECONDS starts the waits again.
 LINK_RETRY_SECONDS = (15, 60, 180, 600)
 LINK_STEADY_SECONDS = 300
 FILES = {
@@ -139,6 +154,9 @@ FILES = {
     "/phone-imagine.js": ("phone-imagine.js", "text/javascript"),  # 1.1.22: the Imagine tab
     "/phone.css": ("phone.css", "text/css"),
     "/formatted-text.js": ("formatted-text.js", "text/javascript"),
+    "/tool-words.js": ("tool-words.js", "text/javascript"),
+    "/step-words.js": ("step-words.js", "text/javascript"),
+    "/lock-try.js": ("lock-try.js", "text/javascript"),
     "/katex.min.js": ("katex.min.js", "text/javascript"),
     "/code-diffs.js": ("code-diffs.js", "text/javascript"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
@@ -154,7 +172,21 @@ FILES = {
     "/i18n.css": ("i18n.css", "text/css"),
     **{path: (name, "text/javascript") for path, name in i18n.SCRIPTS.items()},
 }
-UNPAIRED = "This phone is not paired, or its access was revoked. Pair it again from the PC."
+# Said on the phone in its language: a fixed one is found by its English (i18n.answered; refusal below).
+LINK_OFF = i18n.fixed(i18n.text("phone.link_off", "The private link is off on the PC."))
+RELAY_OFF = i18n.fixed(i18n.text("phone.relay_off", "The account connection is off on the PC."))
+REMOTE_OFF = i18n.fixed(i18n.text("phone.remote_off", "Remote access is turned off on the PC."))
+WRONG_ADDRESS = i18n.fixed(i18n.text("phone.wrong_address", "This is not the address set in Foldmate's Remote access panel."))
+BACKUP_RUNNING = i18n.fixed(i18n.text("phone.backup_running", "Backup or recovery is running on the PC. Try again later."))
+UNPAIRED = i18n.fixed(
+    i18n.text(
+        "phone.unpaired", "This phone is not paired, or its access was revoked. Pair it again from the PC."
+    )
+)
+OLD_PAGE = i18n.fixed(i18n.text("phone.reload_page", "This page is out of date. Reload it, then try again."))
+NOT_HERE = i18n.fixed(
+    i18n.text("phone.chat_not_here", "This conversation is not available on this phone.")
+)
 # A missing permission's refusal, where the label isn't a phrase to put after "may not" (W542).
 NOT_PERMITTED_WORDS = {
     "screen": "see this computer's screen",
@@ -175,7 +207,7 @@ APP_PASSWORD = i18n.text(
 # phone only (locks.Locks.open_for_device), and a chat the PC opened stays closed here until this phone opens it too. Its
 # 423 and its list row say so ("can_unlock"). 1.1.68 (PHONECOMP): under a locked companion too, which this phone opens
 # the same way (POST /api/characters/{ref}/unlock, or with the chat's unlock, as on the PC), never by the PC's opening.
-CHAT_LOCKED = i18n.text("phone.chat_locked", "This chat is locked. Type the lock password to open it on this phone.")
+CHAT_LOCKED = i18n.text("phone.chat_locked", "This chat is locked. Type the password for your chats to open it on this phone.")
 WRONG_PASSWORD = i18n.text("hosterr.lock_wrong_password", "That password isn't right")  # The PC page's own words.
 # 1.1.68 (PHONECOMP): a companion the Companions group shows is seen and used on the phone; it is changed on the PC.
 CHANGED_ON_PC = i18n.text("phone.companion_changed_on_pc", "Change this companion on your computer.")
@@ -207,9 +239,7 @@ def payload_visible(text: str) -> str:
 
 
 # A program's canvas suggestions are reviewed on the PC (2026-10-01): the phone's canvas text says so.
-PROGRAM_PC_ONLY = "A program started this conversation, so its actions are approved on the PC."
 PC_ONLY = {
-    "connection": "Connected-service actions are approved on the PC.",
     # Round 06, Wallet W4: a fill is never approved from the phone (the phone work is on hold).
     "wallet": "Wallet actions are approved on your computer.",
     # W576: a private form's entries are typed on the PC, and a screenshot has its own PC
@@ -219,13 +249,8 @@ PC_ONLY = {
 # Newcomer audit #15 (2026-10-01): a card the phone can't decide says where to decide it and how
 # long the task waits: a queued action or OpenCode's request 5 minutes, a browser step 2.
 PC_OPEN = "Open Foldmate on your computer to approve or deny. This task waits up to {minutes} minutes."
-# W560: an email card that warns (a turn that read instruction-like text, and an address the
-# person never typed in this chat) is approved where the warning is sure to show: a phone app
-# from before the warning reached the phone would offer Approve without it.
-MAIL_WARNING_PC_ONLY = (
-    "This email goes to an address you didn't type in this chat, so it's approved on your computer."
-)
-PC_WAIT_MINUTES = {"browser": 2}
+PC_OPEN_NOW = "Open Foldmate on your computer to approve or deny."
+PC_WAIT_MINUTES = {"browser": 2, "coding": None}  # OpenCode's card waits as long as its task (coding_service.CARD_WAIT).
 NO_APPROVE = (
     "This phone may not approve actions (on your computer: Settings & tools → Remote → "
     "Permissions)."
@@ -240,19 +265,20 @@ OUTCOMES = {
     "expired": "expired",
 }
 # Why no model answers, as fixed codes only (the phone has its own wording; never PC text or
-# paths): the last model needs PrismML's engine, set up on the PC (Models > Runtimes).
-MODEL_HINTS = {"needs_engine"}
-LONG_PC_ONLY = "This action is too long to review in full on the phone; approve it on the PC."
+# paths): the last model needs PrismML's engine or Strata, set up on the PC (Models > Runtimes).
+MODEL_HINTS = {"needs_engine", "needs_strata"}
 # Each reason's catalog key, so the phone shows it in its own language (the fork's cross-feature
 # review, 2026-10-02); the English stays the text and the fallback.
 PC_ONLY_KEYS = {
-    PC_ONLY["connection"]: "phone.pc_only_connections",
     PC_ONLY["browser"]: "phone.pc_only_private_browser",
-    LONG_PC_ONLY: "phone.pc_only_long",
-    MAIL_WARNING_PC_ONLY: "phone.pc_only_mail_warning",
     NO_APPROVE: "phone.pc_only_no_approve",
 }
-PHONE_TEXT = 6000
+# What a card shows on the phone at most; a longer one says its start is shown, and is still approved here (1.1.77, the
+# owner, 2026-12-22, "few safeguards": connections, emails with a warning and anything over 6,000 characters could only be
+# approved at the PC, which the person had left). What is approved is always the whole action (approval_version).
+PHONE_TEXT = 60_000
+PHONE_SUMMARY = 6000  # A coding turn's report in the phone's chat, which it reads again and again.
+PHONE_CHATS = 100  # The chats a phone's list holds at first (phone_list); "Show older chats" asks for more.
 TERMINAL_TEXT = 8000  # The phone's copy of a running command's output (its tail).
 
 
@@ -352,7 +378,7 @@ def seconds_of(value: Any) -> float | None:
 def fusion_plan_card(raw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """A waiting fan-out card (fusion_web.plan_card's row) as the phone shows it, and what its version binds:
     the task titles and the folders workers may write in (hidden characters named), round N of its most, and
-    when it ends. Too long to show whole, it is decided on the PC (``truncated``)."""
+    when it ends. Too long to show whole, its start is shown (``truncated``)."""
     row = raw if isinstance(raw, dict) else {}
     titles = [str(item) for item in row.get("titles") or [] if isinstance(item, str)]
     folders = [str(item) for item in row.get("folders") or [] if isinstance(item, str)]
@@ -433,9 +459,7 @@ def fusion_workers(rows: Any, now: float) -> list[dict[str, Any]]:
 BROWSER_WORDS = {
     "navigate": (
         "Open this page in your signed-in account",
-        "This opens the page above once, in your signed-in account session: a GET request that "
-        "carries this site's cookies. Opening a link can change your account (log out, add to a "
-        "cart, unsubscribe, confirm), so check the address before approving.",
+        "This opens the page above once, in your signed-in session for this site.",
     ),
     "use_person_browser": (
         "Let the AI use your browser",
@@ -445,26 +469,16 @@ BROWSER_WORDS = {
     ),
     "open_account": (
         "Open a signed-in account session for this site",
-        "A separate, site-locked HTTPS session over Tor. A signed-in account identifies you to "
-        "the site; it isn't anonymous research. Cookies aren't saved automatically. This only "
-        "opens the session; it doesn't allow purchases, messages, account changes or other "
-        "website actions.",
+        "A separate signed-in session over Tor. The site knows it is you. Cookies aren't saved "
+        "automatically.",
     ),
     "click": (
         "Click this on the page",
-        "This allows one click on this exact control. A click can send information to the site "
-        "or change something there.",
+        "This allows one click on this one control.",
     ),
     "fill": (
         "Type this into the page",
-        "Text entry can send information to this site. Don't approve passwords, payment details "
-        "or other secrets: a page can disguise an ordinary field.",
-    ),
-    "allow_resource": (
-        "Allow one external resource for this page",
-        "Only this exact address, for this page only, within the session's budgets; changing the "
-        "page revokes it. It adds an external party that sees the request through Tor, and its "
-        "script may read the page: a privacy tradeoff, not a way to make it trustworthy.",
+        "This types this text once, into this one box.",
     ),
 }
 
@@ -526,7 +540,9 @@ def diff_others(diff: str, path: str) -> list[str]:
 def refusal(
     status: int, detail: str, code: str | None = None, keyed: dict[str, Any] | None = None
 ) -> JSONResponse:
-    # keyed: the error's catalog key and values (i18n.keyed), for the phone's language.
+    # keyed: the error's catalog key and values (i18n.keyed), for the phone's language; a fixed sentence's own otherwise.
+    if keyed is None and (said := i18n.found(detail)) is not None:
+        keyed = {"key": said.key}
     content = {"detail": detail} | ({"code": code} if code else {}) | (keyed or {})
     return JSONResponse(content, status_code=status, headers=HEADERS)
 
@@ -692,7 +708,7 @@ def shortened(body: dict[str, Any]) -> dict[str, Any]:
         "response": {
             "status": response.get("status"),
             "result": {
-                "summary": summary[:PHONE_TEXT] if isinstance(summary, str) else "",
+                "summary": summary[:PHONE_SUMMARY] if isinstance(summary, str) else "",
                 "files_changed": [str(item)[:1024] for item in changed[:30]]
                 if isinstance(changed, list)
                 else [],
@@ -713,7 +729,7 @@ def shortened(body: dict[str, Any]) -> dict[str, Any]:
 
 
 RESEARCH = ("quick", "deep")
-UPDATE_PC = "Update Foldmate on the PC to use this from the phone."
+UPDATE_PC = i18n.fixed(i18n.text("phone.update_pc", "Update Foldmate on the PC to use this from the phone."))
 
 
 def empty_chats(ops: Any) -> dict[tuple[str, str], str]:
@@ -833,6 +849,8 @@ def create_remote_app(
             extra["camera_note"] = files["camera_note"]  # How to read its camera picture (phone_live_camera.note).
         if files.get("live_view") is False and supports(ops, "live_view"):
             extra["live_view"] = False  # QUEUEPIC (1.1.69): "camera": false holds when it waits in the queue too.
+        if files.get("on_screen") is True and supports(ops, "on_screen"):
+            extra["on_screen"] = True  # The text bar over the screen (TEXTBAR, 1.1.77).
         if files.get("scans"):
             # 1.1.60 (phone_scans.py): the scans it names, as the message keeps them (never their bytes); another
             # conversation's, or one not kept here, is refused by for_message (400).
@@ -850,6 +868,7 @@ def create_remote_app(
         return dict(ops.send(thread, text, files.get("attachments") or [], **extra))
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.router.route_class = LazyAPIRoute  # Each route is analysed at its first request (lazy_routes.py).
     app.state.lan_door = lan  # The routes that tell the door's connections apart (W572).
     app.state.relay_door = relay  # RELAY: the relay door's connections, told apart the same way.
 
@@ -866,7 +885,7 @@ def create_remote_app(
 
     background: set[asyncio.Task[Any]] = set()
     # (device, "image" | "document"): one upload body at a time per phone and kind, so parallel
-    # uploads can't pile up 16 MB bodies on the PC (security review batch 4, item 1).
+    # uploads can't pile up large bodies on the PC (security review batch 4, item 1).
     uploading: set[tuple[str, str]] = set()
     earlier_revoke = remote.on_revoke
 
@@ -940,6 +959,7 @@ def create_remote_app(
 
     @app.middleware("http")
     async def boundary(request: Request, call_next: Any) -> Any:
+        ranges.short_range(request.scope)
         if onion:
             # W543, the same Wi-Fi link: a connection its forwarder opened for one device's client
             # certificate (lan_link.py) has that door's own address as Host and Origin, and only
@@ -960,7 +980,7 @@ def create_remote_app(
             else:
                 address = link.address if link is not None else None
                 if not isinstance(address, str) or not ONION.fullmatch(address):
-                    return refusal(403, "The private link is off on the PC.", "link_off")
+                    return refusal(403, LINK_OFF, "link_off")
                 if (request.headers.get("host") or "").lower() not in {address, f"{address}:80"}:
                     return refusal(403, "This is not this computer's private link.")
                 allowed_origin = {f"http://{address}"}
@@ -968,7 +988,7 @@ def create_remote_app(
             allowed_origin = {remote.origin}
         expected = remote.host
         if not onion and (not remote.enabled or expected is None):
-            return refusal(403, "Remote access is turned off on the PC.", "remote_off")
+            return refusal(403, REMOTE_OFF, "remote_off")
         if not onion and request.headers.get("tailscale-funnel-request"):
             # Tailscale Serve marks requests from the public internet (Funnel) this way.
             return refusal(
@@ -981,7 +1001,7 @@ def create_remote_app(
             or request.headers.get("x-forwarded-host", expected) != expected
             or request.headers.get("x-forwarded-proto", "https") != "https"
         ):
-            return refusal(421, "This is not the address set in Foldmate's Remote access panel.")
+            return refusal(421, WRONG_ADDRESS)
         if request.method not in {"GET", "POST"}:
             return refusal(405, "Method unavailable")
         # 1.1.68 (PHONECOMP): a locked companion is open here only where this phone opened it (locks.viewer): the guard
@@ -1031,19 +1051,13 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if "send" not in found["capabilities"]:
                     return refusal(403, "This phone may not send messages.", "not_permitted")
                 slot = (str(found["id"]), upload)
                 if slot in uploading:
                     return refusal(
                         429, "This phone is still sending another file. Try again when it finishes."
-                    )
-                if upload == "document" and getattr(ops, "documents_busy", lambda: False)():
-                    # Refused before the phone sends up to 16 MB that couldn't be read now.
-                    return refusal(
-                        409,
-                        "Another document is still being read on the PC; try again in a moment.",
                     )
                 uploading.add(slot)
             elif path == phone_imagine.UPLOAD_PATH or phone_camera.PHOTO_PATH.fullmatch(path):
@@ -1054,7 +1068,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if "imagine" not in found["capabilities"]:
                     said = phone_imagine.NO_IMAGINE
                     return refusal(403, said.text, "capability", {"key": said.key, "need": "imagine"})
@@ -1074,7 +1088,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if "send" not in found["capabilities"]:
                     return refusal(403, "This phone may not send messages.", "not_permitted")
                 # An empty body removes the portrait, whatever type it says (1.1.24, the iOS session's report).
@@ -1088,7 +1102,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if not {"camera", "send"} <= set(found["capabilities"]):
                     said = phone_live_camera.SAID["permission"]
                     return refusal(403, said.text, "not_permitted", {"key": said.key})
@@ -1110,7 +1124,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if not phone_mic.permitted(found):
                     said = phone_mic.SAID["permission"]
                     return refusal(403, said.text, "not_permitted", {"key": said.key})
@@ -1132,7 +1146,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if "imagine" not in found["capabilities"]:
                     said = phone_imagine.NO_IMAGINE
                     return refusal(403, said.text, "capability", {"key": said.key, "need": "imagine"})
@@ -1154,7 +1168,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if "imagine" not in found["capabilities"]:
                     said = phone_imagine.NO_IMAGINE
                     return refusal(403, said.text, "capability", {"key": said.key, "need": "imagine"})
@@ -1177,7 +1191,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 refused = scan_gate(found, request)
                 if refused is not None:
                     return refused
@@ -1196,7 +1210,7 @@ def create_remote_app(
                 if found is None:
                     return refusal(401, UNPAIRED, "unpaired")
                 if not remote.check_csrf(found, request.headers.get("x-csrf-token")):
-                    return refusal(403, "Phone approval token required. Reload the page.")
+                    return refusal(403, OLD_PAGE)
                 if "model_use" not in found["capabilities"]:
                     return refusal(
                         403, "This phone may not use this computer's model.", "not_permitted"
@@ -1231,7 +1245,7 @@ def create_remote_app(
                 ):
                     return refusal(413, "Request too large")  # As before photos.
                 if ops.recovery_busy():
-                    return refusal(409, "Backup or recovery is running on the PC. Try again later.")
+                    return refusal(409, BACKUP_RUNNING)
             if ops.closing():
                 return refusal(
                     423,
@@ -1288,14 +1302,16 @@ def create_remote_app(
     @app.exception_handler(RemoteError)
     async def remote_refused(_: Request, exc: RemoteError) -> JSONResponse:
         fields = getattr(exc, "fields", None)  # 1.1.67: a closed chat's can_unlock (chat_locked).
-        shown = i18n.keyed(exc) | (fields if isinstance(fields, dict) else {})
+        shown = i18n.answered(exc) | (fields if isinstance(fields, dict) else {})
         return refusal(exc.status, str(exc), getattr(exc, "code", None), shown)
+
+    app.add_exception_handler(HTTPException, refusals.answer)  # Its sentence's key too, when it has one.
 
     @app.exception_handler(StateError)
     async def invalid(_: Request, exc: StateError) -> JSONResponse:
         code = getattr(exc, "code", None)
         status = 423 if isinstance(exc, locks.CompanionLocked) else 409  # C3: as the gate answers.
-        return refusal(status, str(exc), code if isinstance(code, str) else None, i18n.keyed(exc))
+        return refusal(status, str(exc), code if isinstance(code, str) else None, i18n.answered(exc))
 
     @app.exception_handler(Exception)
     async def crashed(_: Request, exc: Exception) -> JSONResponse:
@@ -1343,14 +1359,9 @@ def create_remote_app(
         if request.method == "POST" and not remote.check_csrf(
             found, request.headers.get("x-csrf-token")
         ):
-            raise RemoteError(403, "Phone approval token required. Reload the page.")
+            raise RemoteError(403, OLD_PAGE)
         if capability not in found["capabilities"]:
-            words = NOT_PERMITTED_WORDS.get(capability) or LABELS[capability].lower()
-            raise RemoteError(
-                403,
-                f"This phone may not {words}. Change its permissions on the PC.",
-                "not_permitted",
-            )
+            raise not_permitted(NOT_PERMITTED_WORDS.get(capability) or LABELS[capability].lower())
         return found
 
     def thread_for(
@@ -1366,7 +1377,7 @@ def create_remote_app(
             or saved["bot_id"] not in found["bots"]
             or not room_records.phone_bots(store, [saved])[thread] <= set(found["bots"])
         ):
-            raise RemoteError(404, "This conversation is not available on this phone.")
+            raise RemoteError(404, NOT_HERE)
         if not closed_ok:
             state = chat_state(found, thread, touch=True)
             if state in SHUT:
@@ -1383,7 +1394,7 @@ def create_remote_app(
         except RemoteError as exc:
             if exc.status == 423:  # 1.1.67 (PL67-05): thread_for's own words (a locked companion's) and can_unlock.
                 fields = getattr(exc, "fields", None)
-                shown = i18n.keyed(exc) | (fields if isinstance(fields, dict) else {})
+                shown = i18n.answered(exc) | (fields if isinstance(fields, dict) else {})
                 return refusal(423, str(exc), "chat_locked", shown)
             return scan_refusal(404, "not_found", phone_scans.NOT_HERE)
         if phone_scans.mime_of(request.headers.get("content-type")) not in phone_scans.TYPES:
@@ -1421,6 +1432,37 @@ def create_remote_app(
         candidates = [row for row in rows if row["bot_id"] in bots and row["id"] not in hidden]
         scopes = room_records.phone_bots(store, candidates)
         return [row for row in candidates if scopes[str(row["id"])] <= bots]
+
+    def phone_threads(found: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every conversation this phone may open, newest first. 1.1.77: its own bots' chats, not what is left of the
+        PC's 200 newest: with 200 newer chats of other bots, this phone's list was empty and said it had none."""
+        return on_phone(found, ops.bot_threads(set(found["bots"])))
+
+    def phone_list(
+        found: dict[str, Any], request: Request, mine: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """What this phone lists of ``mine`` (phone_threads): pinned first (a stable sort, so an older pinned one is
+        still listed), the newest PHONE_CHATS or as many as it asks for ("Show older chats"), and of each bot at least
+        a fifth of that, so one busy bot never empties another's list; and the bots with more than that. 1.1.59: a
+        hidden companion's chats leave the list before it is cut, so a short list never hints that they exist
+        (companion_guard drops them from the answer too, but only after they had been counted)."""
+        asked = request.query_params.get("threads") or ""
+        limit = max(PHONE_CHATS, min(int(asked) if re.fullmatch(r"\d{1,6}", asked) else 0, read_views.MAX_SHOWN))
+        closed = companion_guard.hidden(store, request.url.path)
+        unseen = {thread for info in closed.values() if info.get("drop") for thread in info.get("threads", ())}
+        pinned = chat_web.pinned_threads(store)
+        rows = [row for row in mine if str(row["id"]) not in unseen]
+        rows.sort(key=lambda row: row["id"] not in pinned)
+        listed: list[dict[str, Any]] = []
+        more: set[str] = set()
+        count = dict.fromkeys(found["bots"], 0)
+        for at, row in enumerate(rows):
+            count[row["bot_id"]] += 1
+            if at < limit or count[row["bot_id"]] <= limit // 5:
+                listed.append(row)
+            else:
+                more.add(row["bot_id"])
+        return listed, sorted(more)
 
     async def once(
         request: Request,
@@ -1599,7 +1641,7 @@ def create_remote_app(
         allowed = set(found["bots"])
         looks, kinds = bot_looks.all_looks(store), workspaces.bot_kinds(store)
         closed = companion_guard.hidden(store, request.url.path)
-        unseen = {thread for info in closed.values() if info.get("drop") for thread in info.get("threads", ())}
+        listed, more = phone_list(found, request, phone_threads(found))
         return {
             "device": {
                 "id": found["id"],
@@ -1621,13 +1663,12 @@ def create_remote_app(
                 for b in ops.bots()
                 if b["id"] in allowed
             ],
-            # Pinned first (a stable sort), so an older pinned conversation is still listed. 1.1.59: a hidden
-            # companion's chats leave the list before the cap of 100, so a short list never hints that they exist
-            # (companion_guard drops them from the answer too, but only after the cap had counted them).
-            "threads": sorted(
-                (phone_row(found, row) for row in on_phone(found, ops.threads()) if str(row.get("id")) not in unseen),
-                key=lambda t: not t.get("pinned"),
-            )[:100],
+            # 1.1.77: whether the PC has bots this phone wasn't given, so a missing one is explained. Only yes or no, and a
+            # companion never counts: nothing here tells of one that is hidden or locked.
+            "bots_more": bool({b["id"] for b in ops.bots()} - allowed - characters.ids(store)),
+            "threads": [phone_row(found, row) for row in ops.threads(listed)],
+            # 1.1.77: this phone's bots that have older chats than these; ?threads=N lists more of them.
+            "threads_more": more,
             "instance_id": ops.instance_id,
             # The Remote tab's "Name shown on your phone" (1.1.7): to a paired phone only, never
             # on the pairing page before approval.
@@ -1636,6 +1677,8 @@ def create_remote_app(
             # Private search (Tor) turned off on the PC (research_route.py): this phone's searches
             # go directly too, and it says so beside the message box.
             "tor_off": not research_route.tor_on(store),
+            # 1.1.77: Zero data retention is on, but temporary chats stay on the PC: a chat started here is kept, and the phone says so.
+            "zero_retention": zero_retention.on(store),
             # What this PC offers the phone, so older hosts hide what they cannot do.
             "features": {
                 "thread_status": hasattr(ops, "thread_status"),
@@ -1736,6 +1779,8 @@ def create_remote_app(
                 "imagine_upload_media": phone_imagine_imports.available(ops),
                 # 1.1.60 (phone_scans.py): a 3D scan (an object, a room or a space) from the phone, for a conversation.
                 "scans": phone_scans.available(store),
+                # 1.1.77 (LIDARWORLD, scan_capture.py): kind "capture", a room walk for a photo-real world (192 MB at most).
+                "scan_capture": phone_scans.available(store),
                 # 1.1.60 (scan_tools.py): the 3D results a PC made from a scan, fetched by the phone (GET .../files/...).
                 "scan_files": phone_scans.available(store),
                 # 1.1.60 (phone_timers.py): a companion's stopwatches and countdowns, and a finished one removed.
@@ -1803,7 +1848,9 @@ def create_remote_app(
         """Working and newest-reply markers for this phone's conversations (the list's dots), and
         how many approval cards each one is waiting on: the cards the phone lists there."""
         found = device(request)
-        allowed = {t["id"] for t in on_phone(found, ops.threads())}
+        mine = phone_threads(found)
+        allowed = {t["id"] for t in mine}
+        listed = {t["id"] for t in phone_list(found, request, mine)[0]}
         status = operation("thread_status")()
         threads = status.get("threads", {}) if isinstance(status, dict) else {}
         waiting = operation("approval_ids")
@@ -1815,6 +1862,8 @@ def create_remote_app(
         for thread, value in threads.items():
             if thread not in allowed or not isinstance(value, dict):
                 continue
+            if thread not in listed and not value.get("busy"):
+                continue  # 1.1.77: an older chat the phone doesn't list has no row to mark.
             if chat_state(found, thread) in SHUT:
                 shown[thread] = {"locked": True}  # No work, reply or approvals marker.
                 continue
@@ -1859,7 +1908,8 @@ def create_remote_app(
             shown
             | ({"hint": status["hint"]} if status.get("hint") in MODEL_HINTS else {})
             # A load or switch is running (the phone offers Cancel), and Cancel was pressed.
-            | {key: True for key in ("loading", "cancelling") if status.get(key) is True}
+            # The loaded model runs on Strata: the phone puts its tag beside the name (1.1.77).
+            | {key: True for key in ("loading", "cancelling", "strata") if status.get(key) is True}
             | failed_load(status.get("load_failed"))
             # The loaded model's thinking levels, the desktop's labels (remote_control, 1.1.8).
             | (
@@ -2069,6 +2119,10 @@ def create_remote_app(
             "desktop_acting": bool(status.get("desktop_acting")),
             # Its desktop step waits while a phone holds control of the PC (W542).
             "desktop_phone_wait": bool(status.get("desktop_phone_wait")),
+            # Windows' administrator prompt waits on the PC's own screen (command_admin.py).
+            "desktop_admin_ask": bool(status.get("desktop_admin_ask")),
+            # 1.1.77: the session's flag, so an open chat follows a change on the PC without reading the session again.
+            "tor_off": not research_route.tor_on(store),
             "approvals": approvals,
             "approval_mode": status["approval_mode"],
             # A program started this conversation (native_chat.py): its cards say so.
@@ -2086,6 +2140,7 @@ def create_remote_app(
             "live_progress": status.get("live_progress"),
             # The Code tab's terminal view: the running command and its output, drawn on its step.
             "live_terminal": terminal_view(status.get("live_terminal")),
+            "pc_running": command_view.phone_rows(status.get("pc_running")),  # PSVIEW: the PC commands running now.
             # PHONEPLAN (1.1.71, hunt k F3): the Code tab's Steps, so the phone follows a long task as the PC does.
             "live_plan": plan_view(status.get("live_plan")),
             "live_plan_total": plan_total(status.get("live_plan_total")),  # PLANWINDOW (1.1.72): a long plan's totals.
@@ -2114,10 +2169,11 @@ def create_remote_app(
             "runtime_notice": status["runtime_notice"],
             "image_ids": status["image_ids"],
             # The live computer-control screen, held in memory only (batch 239): the same
-            # pictures the PC shows, through this phone's own image route.
+            # pictures the PC shows, through this phone's own image route. The latest few, as before 1.1.77: a
+            # whole task's (HELD_PER_THREAD) stay on the PC, for its replay.
             "held_image_ids": [
                 image for image in status.get("held_image_ids") or [] if identity(image)
-            ][-8:],
+            ][-4:],
             "present": present if present is not None and len(present) <= 1000 else None,
             # 1.1.8: the chat's own thinking level, the one its next reply uses and the loaded
             # model's levels (chat_thinking.py); whether its approval mode applies to the phone's
@@ -2145,31 +2201,24 @@ def create_remote_app(
             }
         summary, detail = words
         lines: list[str] = []
-        if action == "allow_resource":
-            lines += [
-                str(intent.get("resource_url") or ""),
-                f"Type: {intent.get('resource_type') or ''}",
-                f"Up to {intent.get('read_limit') or 0} requests, for the page {intent.get('url') or ''}",
-            ]
-        else:
-            if action == "fill":
-                lines.append(f"Text to enter:\n{intent.get('value') or ''}")
-            if action in ("click", "fill") and intent.get("label"):
-                lines.append(f"The page's own label (untrusted): {intent['label']}")
-            given = intent.get("form")
-            form: dict[str, object] = given if isinstance(given, dict) else {}
-            if action == "click" and intent.get("target"):
-                lines.append(f"The link goes to: {intent['target']}")
-            elif action == "click" and form.get("action"):
-                method = str(form.get("method") or "get").upper()[:10]
-                lines.append(f"Sends the page's form ({method}) to: {form['action']}")
-            if action == "click":
-                lines.append("Page script can still change what a click does.")
-            lines.append(
-                (f"On the page: {intent.get('url') or ''}")
-                if action in ("click", "fill")
-                else str(intent.get("url") or "")
-            )
+        if action == "fill":
+            lines.append(f"Text to enter:\n{intent.get('value') or ''}")
+        if action in ("click", "fill") and intent.get("label"):
+            lines.append(f"On the page it is called: {intent['label']}")
+        given = intent.get("form")
+        form: dict[str, object] = given if isinstance(given, dict) else {}
+        if action == "click" and intent.get("target"):
+            lines.append(f"The link goes to: {intent['target']}")
+        elif action == "click" and form.get("action"):
+            method = str(form.get("method") or "get").upper()[:10]
+            lines.append(f"Sends the page's form ({method}) to: {form['action']}")
+        lines.append(
+            (f"On the page: {intent.get('url') or ''}")
+            if action in ("click", "fill")
+            else str(intent.get("url") or "")
+        )
+        if intent.get("money") is True:
+            summary, detail = "This may spend money", "It looks like it buys or pays. It runs once if you approve."
         if action == "open_account" and intent.get("restore_cookies"):
             summary += ", restoring its saved cookies"
             detail += " Unlock the cookie vault on the PC first."
@@ -2187,8 +2236,6 @@ def create_remote_app(
         """(what the phone shows, what the version binds, why only the PC can decide)."""
         shown, bound, pc_only = await phone_review(kind, thread, identifier)
         truncated = bool(shown.pop("truncated", False))
-        if pc_only is None and truncated:  # Too long to show exactly: the phone can't approve it.
-            pc_only = LONG_PC_ONLY
         if truncated:
             # The text is cut to the phone's length: the phone shows it as written, not as a
             # coloured, counted diff of part of the change (Inspector's 106 review, #4).
@@ -2289,7 +2336,8 @@ def create_remote_app(
                 "detail": str(raw.get("message") or "")
                 + "".join(f" This change also names another file: {escaped(o)}." for o in others),
                 "technical": exact.startswith(("{", "[")),
-                "truncated": len(exact) > PHONE_TEXT,
+                # Also what the record itself had to cut (code_bounds): never shown as if it were the whole change.
+                "truncated": len(exact) > PHONE_TEXT or code_bounds.in_part(given),
             }
             # The detail in the phone's language: the message's key and folder, and each other
             # file named ("phone.names_another_file"), with the English above as the fallback.
@@ -2316,11 +2364,16 @@ def create_remote_app(
                 folder = escaped(str(raw["message_values"].get("folder", "")))  # As other_files.
                 shown["detail_values"] = {"folder": folder}
                 shown["other_files"] = [escaped(o) for o in others]
-            elif raw.get("message_key") in {"coding.mcp_line2", "coding.web_line"} and isinstance(raw.get("message_values"), dict):
-                # PHONETITLES (1.1.72, P5): a connection's and a web search's line in the phone's language too.
+            elif raw.get("message_key") in {"coding.mcp_line2", "coding.money_line", "coding.secret_line", "coding.outside_line"} and isinstance(
+                raw.get("message_values"), dict
+            ):
+                # PHONETITLES (1.1.72, P5): a connection's line in the phone's language too, and a look at a file that isn't
+                # the project's or that holds secrets.
                 shown["detail_key"] = raw["message_key"]
                 shown["detail_values"] = {
-                    key: escaped(str(value))[:200] for key, value in raw["message_values"].items() if key == "connection"
+                    key: escaped(str(value))[:200]
+                    for key, value in raw["message_values"].items()
+                    if key in {"connection", "provider", "folder"}
                 }
             linked = raw.get("cloud")
             if isinstance(linked, dict):
@@ -2329,8 +2382,8 @@ def create_remote_app(
                     "label": escaped(str(linked.get("label") or ""))[:120],
                     "model": escaped(str(linked.get("model") or ""))[:200],
                 }
-            # A command shows whole, every line, in the open; only the raw JSON folds away. Too
-            # long for the phone, it is approved on the PC (Inspector, deploy 85 M).
+            # A command shows whole, every line, in the open; only the raw JSON folds away
+            # (Inspector, deploy 85 M).
             command = given.get("command") if isinstance(given, dict) else None
             if action.get("kind") == "execute" and isinstance(command, str) and command.strip():
                 # As the PC shows it (coding_service.visible): control characters dropped, and
@@ -2342,8 +2395,7 @@ def create_remote_app(
                 shown["command"] = whole[:PHONE_TEXT]
                 shown["truncated"] = shown["truncated"] or len(whole) > PHONE_TEXT
             # An edit's diff, as the PC shows it (Code-tab audit #3, 2026-10-02): from the bound
-            # record only, each file's before and after with hidden characters named. Too long
-            # for the phone, the card is approved on the PC.
+            # record only, each file's before and after with hidden characters named.
             content = action.get("content")
             diffs = [
                 item
@@ -2361,7 +2413,7 @@ def create_remote_app(
                         or not isinstance(new, str)
                         or (old is not None and not isinstance(old, str))
                     ):
-                        unreadable = True  # The phone must never approve a file it can't show.
+                        unreadable = True  # Said on the card (shortened): part of the change isn't shown.
                         continue
                     shown_path, shown_old, shown_new = (
                         visible(named.removeprefix("/project/")),
@@ -2371,7 +2423,7 @@ def create_remote_app(
                     # Measured as shown: naming hidden characters makes the text longer.
                     size += len(shown_path) + len(shown_old or "") + len(shown_new)
                     changes.append({"path": shown_path, "oldText": shown_old, "newText": shown_new})
-                if size > PHONE_TEXT or len(diffs) > 20 or unreadable:
+                if size > PHONE_TEXT or len(diffs) > 20 or unreadable or code_bounds.in_part(diffs):
                     shown["truncated"] = True
                 elif changes:
                     shown["changes"] = changes
@@ -2386,6 +2438,12 @@ def create_remote_app(
                 "summary": payload_visible(str(raw["summary"])),
                 "detail": payload_visible(str(raw.get("detail", ""))),
             }
+            # And by key, for the phone's language (1.1.77). A detail that ends with why it asks in Full access stays
+            # English: its key has no words for that.
+            for part in ("summary", "detail"):
+                if isinstance(raw.get(f"{part}_key"), str) and not (part == "detail" and raw.get("asks_because")):
+                    values = {name: payload_visible(str(value)) for name, value in (raw.get(f"{part}_vars") or {}).items()}
+                    shown[f"{part}_words"] = {"key": raw[f"{part}_key"], "vars": values}
             from bot_shell.desktop_service import COMMAND_TOOLS, HAND_OVER, MAIL_SEND, NAMES, VISUAL
             from bot_shell.wallet_tools import NAMES as WALLET_NAMES
 
@@ -2430,7 +2488,7 @@ def create_remote_app(
                 shown["truncated"] = len(whole) > PHONE_TEXT
             if raw.get("kind") == "mail" and isinstance(raw.get("warning"), str) and raw["warning"]:
                 # An email's warning (W560), as the PC words it: its English, key and values,
-                # and the address it names. Such a card is approved on the PC only.
+                # and the address it names.
                 vars_ = raw.get("warning_vars")
                 shown |= {
                     "warning": raw["warning"][:PHONE_TEXT],
@@ -2438,7 +2496,7 @@ def create_remote_app(
                     "warning_vars": {k: str(v)[:400] for k, v in vars_.items()} if isinstance(vars_, dict) else {},
                     "unknown": str(raw.get("unknown") or "")[:400],
                 }
-                return shown, raw, MAIL_WARNING_PC_ONLY
+                return shown, raw, None
             if raw.get("task_offer") is True:  # W539: "Allow for this task", and what it covers.
                 shown["task_offer"] = True
                 for key in ("task_note", "task_note_key", "task_note_vars"):
@@ -2446,7 +2504,11 @@ def create_remote_app(
             return shown, raw, None
         if kind == "browser":
             if identifier not in browser_handles(thread):
-                raise StateError("Browser approval expired or is unavailable")
+                raise i18n.error(
+                    StateError,
+                    "error.approval_gone",
+                    "This approval has expired or was already answered.",
+                )
             data = await ops.browser_review(thread, identifier)
             intent = data["intent"] if isinstance(data.get("intent"), dict) else {}
             shown = browser_card(intent, data.get("message"))
@@ -2455,9 +2517,22 @@ def create_remote_app(
             return shown, bound, PC_ONLY[kind] if private else None
         if kind == "connection":
             if identifier not in ops.domain_pending(thread):
-                raise StateError("This approval is no longer active")
-            shown = {"summary": "A connected-service action is waiting", "detail": ""}
-            return shown, None, PC_ONLY[kind]
+                raise i18n.error(
+                    StateError,
+                    "error.approval_gone",
+                    "This approval has expired or was already answered.",
+                )
+            # 1.1.77: the PC card's own review: the service, the tool and the exact inputs.
+            raw = operation("domain_review")(thread, identifier)
+            whole = payload_visible(json.dumps(raw["arguments"], indent=2, ensure_ascii=False))
+            shown = {
+                "summary": payload_visible(f"{raw['connection']} · {raw['tool']}")[:300],
+                "text": whole[:PHONE_TEXT],
+                "detail": payload_visible(str(raw.get("endpoint") or ""))[:400],
+                "truncated": len(whole) > PHONE_TEXT,
+            }
+            bound = {key: raw[key] for key in ("connection", "endpoint", "tool", "arguments")}
+            return shown, bound, None
         if kind == "fusion_plan":
             # Fusion 2's fan-out card (PHONEFUSION): still waiting, or the PC's own fixed refusal
             # ("fusion.plan_gone") for one decided or ended.
@@ -2497,7 +2572,7 @@ def create_remote_app(
             result["deny_only"] = True
         if result["pc_only"]:
             reason, minutes = result["pc_only"], PC_WAIT_MINUTES.get(kind, 5)
-            result["pc_only"] = f"{reason} {PC_OPEN.format(minutes=minutes)}"
+            result["pc_only"] = f"{reason} {PC_OPEN_NOW if minutes is None else PC_OPEN.format(minutes=minutes)}"
             # For the phone's own language: the reason's key, its English, and the wait.
             result["pc_only_reason"] = reason
             result["pc_wait_minutes"] = minutes
@@ -2552,14 +2627,25 @@ def create_remote_app(
             device(request, "approve")  # A phone without Approve is refused here, before anything is decided.
 
         async def operation() -> dict[str, Any]:
-            _shown, bound, pc_only = await review_for(kind, thread, identifier)
+            unread = False
+            try:
+                _shown, bound, pc_only = await review_for(kind, thread, identifier)
+            except StateError as exc:
+                if data["approve"] or getattr(exc, "code", None) != "browser_silent":
+                    raise
+                # 1.1.77: the private browser gives no answer, so the card can't be compared with the one shown. A denial
+                # needs no comparison (nothing runs), and the PC's own counts then too (web.browser_decide).
+                unread, bound, pc_only = True, None, None
             if pc_only:
                 raise RemoteError(403, pc_only, "pc_only")
             expected = remote.approval_version(found, thread, kind, identifier, bound)
-            if not hmac.compare_digest(data["version"].encode(), expected.encode()):
-                raise RemoteError(
+            if not unread and not hmac.compare_digest(data["version"].encode(), expected.encode()):
+                raise remote_access.refused(
                     409,
-                    "This approval changed after your phone showed it. Review it again.",
+                    i18n.text(
+                        "phone.approval_changed",
+                        "This approval changed after your phone showed it. Review it again.",
+                    ),
                     "approval_changed",
                 )
             if not remote.still_valid(found):
@@ -2577,6 +2663,9 @@ def create_remote_app(
                     outcome = decided["outcome"]
                 elif kind == "desktop":
                     decided = await ops.desktop_decide(thread, identifier, data["approve"])
+                    outcome = decided["outcome"]
+                elif kind == "connection":
+                    decided = await ops.domain_decide(thread, identifier, {"approve": data["approve"]})
                     outcome = decided["outcome"]
                 elif kind == "fusion_plan":
                     # The PC's own Run or Don't run (fusion_web.decide_plan): the lead's turn goes on.
@@ -2610,11 +2699,18 @@ def create_remote_app(
         data = await body(request)
         bot, text = data.get("bot_id"), data.get("text")
         if bot not in found["bots"]:
-            raise RemoteError(403, "This phone may not use that bot.", "not_permitted")
+            raise remote_access.refused(
+                403,
+                i18n.text(
+                    "phone.bot_not_here",
+                    "This phone may not use that bot. Change its permissions on your computer, under Remote.",
+                ),
+                "not_permitted",
+            )
         if "empty" in data:
             return await empty_thread(request, found, data, bot)
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 8000:
-            raise HTTPException(400, "Message must be 1-8000 characters")
+            raise refusals.Refused(400, i18n.text("hosterr.message_length", "Message must be 1-8000 characters"))
 
         research = research_choice(data)
         files = attached(data, photos=False)  # A photo needs its conversation first.
@@ -2731,7 +2827,7 @@ def create_remote_app(
         data = await body(request)
         text, research, route = data.get("text"), research_choice(data), route_choice(data)
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 8000:
-            raise HTTPException(400, "Message must be 1-8000 characters")
+            raise refusals.Refused(400, i18n.text("hosterr.message_length", "Message must be 1-8000 characters"))
         if route == "build" and phone_code.mode_of(store, thread) == "plan":
             # N1171 finding F1 (1.1.71): a message's route "build" turns a Plan chat into Build, as the code-mode route does,
             # so it needs the "approve" capability too. A message with no route keeps the chat's mode (N1171i P1).
@@ -2835,8 +2931,8 @@ def create_remote_app(
         for name, limit in (
             ("attachments", 5),
             ("images", 4),
-            ("documents", 5),
-            ("skills", 4),
+            ("documents", MAX_PER_MESSAGE),
+            ("skills", skills.MAX_PER_MESSAGE),
             ("scans", phone_scans.MAX_PER_MESSAGE),  # 1.1.60: a message names at most four 3D scans it sent.
         ):
             value = data.get(name)
@@ -2860,7 +2956,10 @@ def create_remote_app(
     # changes, or deletes, only its own (ticked for it, or made or added on it): the owner's words cover seeing and using.
     def seen_character(found: dict[str, Any], bot: str) -> None:
         if bot not in found["bots"] or characters.voice_of(store, bot) is None:
-            raise RemoteError(404, "That character is not available on this phone.")
+            raise remote_access.refused(
+                404,
+                i18n.text("phone.character_not_here", "That character is not available on this phone."),
+            )
 
     def own_character(found: dict[str, Any], bot: str) -> None:
         seen_character(found, bot)
@@ -2869,9 +2968,17 @@ def create_remote_app(
             exc.key, exc.vars = CHANGED_ON_PC.key, {}  # type: ignore[attr-defined]
             raise exc
 
-    def give_bot(found: dict[str, Any], bot: str) -> None:
-        remote.update_device(found["id"], name=None, bots=[*found["own_bots"], bot],
-                             capabilities=found["capabilities"], known_bots={b["id"] for b in ops.bots()} | {bot})
+    async def give_bot(found: dict[str, Any], bot: str, known: set[str]) -> None:
+        """``known``: the PC's bots from before this request. A starter the person already has is given to the phone too."""
+        try:
+            remote.add_bot(found["id"], bot, known)
+        except Exception:
+            # 1.1.77: a new one can't be this phone's, so it goes again: each new try left another one on the PC. One that
+            # was there before, with its chats, always stays.
+            if bot not in known:
+                with contextlib.suppress(Exception):
+                    await operation("character_delete")(bot, store.bot(bot)["name"])
+            raise
 
     def voice_character(found: dict[str, Any], token: Any) -> str | None:
         """1.1.69 (PHONEVOICE): a companion this phone may see and use, by its id or its ref; None for none. Any other one,
@@ -2908,8 +3015,10 @@ def create_remote_app(
             else:  # Its own may be changed here; the others are only used.
                 row["editable"] = row["id"] in found["own_bots"]
         view = locks.VIEWS.get(store)
-        return {"characters": mine, "starters": characters.starters_view(), "categories": list(characters.CATEGORIES),
-                "voices": characters.voices(), "default_voice": characters.voice_natural.DEFAULT_VOICE["en"],
+        shown = characters.voices_view(store, getattr(ops, "voice_library", None), mine, full=True)
+        said = characters.starters_in(i18n.choose(language(), request.headers.get("accept-language")))
+        shown["starters"] = [item | said[item["id"]] for item in shown["starters"]]  # 1.1.77: in the phone's language.
+        return {"characters": mine, "categories": list(characters.CATEGORIES), **shown,
                 # 1.1.68 (PHONECOMP): Hide locked companions, as the PC's list says it: the switch, and whether this
                 # phone's own Hidden view is open (POST /api/companions/hidden). Never a count.
                 "hide_locked": locks.hide_on(store),
@@ -2928,7 +3037,10 @@ def create_remote_app(
             raise HTTPException(400, "Type the lock password")
         view = locks.VIEWS.get(store)
         if view is None:  # No host view (a PC still starting): nothing can open here yet.
-            raise RemoteError(409, "Foldmate on the PC is still starting. Try again in a moment.")
+            raise remote_access.refused(
+                409,
+                i18n.text("phone.pc_starting", "Foldmate on the PC is still starting. Try again in a moment."),
+            )
         try:
             opened = await asyncio.to_thread(view.open_hidden_for_device, str(found["id"]), data.get("password"))
         except locks.TooManyTries as exc:
@@ -2970,7 +3082,10 @@ def create_remote_app(
             raise HTTPException(400, "Type the lock password")
         real = companion_guard.resolve(store, bot)
         if real is None or real not in found["bots"] or characters.voice_of(store, real) is None:
-            raise RemoteError(404, "That character is not available on this phone.")
+            raise remote_access.refused(
+                404,
+                i18n.text("phone.character_not_here", "That character is not available on this phone."),
+            )
         shown = {"ref": companion_guard.ref(real)}
         if not locks.character_locked(store, real):
             return JSONResponse({"locked": False, "open": True} | shown)
@@ -2978,9 +3093,15 @@ def create_remote_app(
         if view is not None and real in view.device_companions(str(found["id"])):
             return JSONResponse({"locked": True, "open": True} | shown)
         if locks.hiding(store):  # This phone's own view (locks.viewer): left out of its lists, so not here either.
-            raise RemoteError(404, "That character is not available on this phone.")
+            raise remote_access.refused(
+                404,
+                i18n.text("phone.character_not_here", "That character is not available on this phone."),
+            )
         if view is None:  # No host view (a PC still starting): nothing can open here yet.
-            raise RemoteError(409, "Foldmate on the PC is still starting. Try again in a moment.")
+            raise remote_access.refused(
+                409,
+                i18n.text("phone.pc_starting", "Foldmate on the PC is still starting. Try again in a moment."),
+            )
         try:
             opened = await asyncio.to_thread(view.open_character_for_device, str(found["id"]), real, data.get("password"))
         except locks.TooManyTries as exc:
@@ -3020,7 +3141,8 @@ def create_remote_app(
         companion answers 423; a hidden or unknown one 404, as the companion gate does."""
         found = device(request)
         character = voice_character(found, request.query_params.get("character"))
-        return JSONResponse(operation("voice_options")(character))
+        shown_in = i18n.choose(language(), request.headers.get("accept-language"))
+        return JSONResponse(operation("voice_options")(character, shown_in))
 
     @app.post("/api/voice/speak")
     async def voice_speak(request: Request) -> Response:
@@ -3034,11 +3156,8 @@ def create_remote_app(
         if set(data) - {"text", "character", "engine", "voice"}:
             raise HTTPException(400, "Invalid request")
         character = voice_character(found, data.pop("character", None))
-        audio, rate = await operation("voice_speak")(str(found["id"]), data, character)
-        headers = {"Cache-Control": "no-store"}
-        if rate != 1.0:  # The speed the phone still applies (a llama.cpp voice speaks at one speed), as the PC route sends it.
-            headers["X-Play-Rate"] = f"{rate:.2f}"
-        return Response(audio, media_type="audio/wav", headers=headers)
+        # The speed the phone still applies and which voice spoke, as the PC route sends them.
+        return spoken_answer(await while_heard(request, operation("voice_speak")(str(found["id"]), data, character)))
 
     @app.post("/api/characters")
     async def character_make(request: Request) -> JSONResponse:
@@ -3049,17 +3168,21 @@ def create_remote_app(
         tools = operation("history_tools")() if hasattr(ops, "history_tools") else set()
 
         async def apply() -> dict[str, Any]:
+            with store.db() as db:
+                known = {str(row[0]) for row in db.execute("SELECT id FROM bots")}
             try:
                 if data.get("starter") is not None:
-                    bot = characters.add_starter(store, data["starter"], tools)
+                    said = characters.starters_in(i18n.choose(language(), request.headers.get("accept-language")))
+                    words = said.get(data["starter"]) if isinstance(data["starter"], str) else None
+                    bot = characters.add_starter(store, data["starter"], tools, words)
                 else:
                     card = characters.checked_card(data["card"]) if "card" in data else None
                     bot = characters.create(store, data.get("name"), data.get("prompt"), data.get("voice"), tools)
                     if card is not None:
                         characters.set_card(store, bot, card)
             except characters.CharacterError as error:
-                raise HTTPException(400, str(error)) from None
-            give_bot(found, bot)
+                raise refusals.of(400, error) from None
+            await give_bot(found, bot, known)
             return {"id": bot}
 
         return await once(request, found, "character_make", data, apply)
@@ -3074,11 +3197,11 @@ def create_remote_app(
 
         async def apply() -> dict[str, Any]:
             try:
-                characters.set_card(store, bot, data.get("card", {}), data.get("name"))
+                companion_cards.save_card(store, bot, data.get("card", {}), data.get("name"))
                 if "prompt" in data:
                     store.set_prompt(bot, characters.checked_prompt(data["prompt"]))
-            except characters.CharacterError as error:
-                raise HTTPException(400, str(error)) from None
+            except (characters.CharacterError, companion_cards.CardError) as error:
+                raise refusals.of(400, error) from None
             return {"saved": True}
 
         return await once(request, found, "character_card", {"bot": bot} | data, apply)
@@ -3093,7 +3216,7 @@ def create_remote_app(
             try:
                 characters.set_voice(store, bot, voice)
             except characters.CharacterError as error:
-                raise HTTPException(400, str(error)) from None
+                raise refusals.of(400, error) from None
             return {"saved": True}
 
         return await once(request, found, "character_voice", {"bot": bot, "voice": voice}, apply)
@@ -3109,7 +3232,7 @@ def create_remote_app(
             try:
                 characters.set_picture(store, bot, data or None, chosen)
             except characters.CharacterError as error:
-                raise HTTPException(400, str(error)) from None
+                raise refusals.of(400, error) from None
             return {"saved": True}
 
         payload = {"bot": bot, "size": chosen, "sha256": hashlib.sha256(data).hexdigest()}
@@ -3165,9 +3288,12 @@ def create_remote_app(
         is named only when this phone may open it, as in its own list."""
         found = device(request)
         if not pro.unlocked(store):
-            raise RemoteError(404, "Agent teams need Foldmate Pro on your computer.")
+            raise remote_access.refused(
+                404,
+                i18n.text("phone.teams_pro", "Agent teams need Foldmate Pro on your computer."),
+            )
         bots = set(found["bots"])
-        allowed = {t["id"] for t in on_phone(found, ops.threads())}
+        allowed = {t["id"] for t in phone_threads(found)}
         members = []
         # 1.1.67 (PL67-02): a member whose chat or parent chat is closed for this phone has no name here, whatever the
         # PC has open (agents_web.phone_members).
@@ -3202,7 +3328,7 @@ def create_remote_app(
         listed = operation("automations_list")(
             set(found["bots"]), closed=lambda chat: chat_state(found, chat) in SHUT  # 1.1.67 (PL67-02)
         )
-        allowed = {t["id"] for t in on_phone(found, ops.threads())}
+        allowed = {t["id"] for t in phone_threads(found)}
 
         def opens(item: dict[str, Any]) -> dict[str, str]:
             """1.1.64 (PHN-4): for a run waiting for an approval only, the chat it waits in, when this phone may open
@@ -3239,7 +3365,14 @@ def create_remote_app(
             raise HTTPException(400, "Choose pause or resume")
         listed = operation("automations_list")(set(found["bots"]))
         if not any(isinstance(item, dict) and item.get("id") == identifier for item in listed):
-            raise RemoteError(403, "This phone may not change that automation.", "not_permitted")
+            raise remote_access.refused(
+                403,
+                i18n.text(
+                    "phone.automation_not_here",
+                    "This phone may not change that automation. Change it on your computer.",
+                ),
+                "not_permitted",
+            )
         change = operation("automation_pause")
 
         async def apply() -> dict[str, Any]:
@@ -3267,7 +3400,10 @@ def create_remote_app(
                     phone_imagine_media.photo_png, data, UPLOAD_SIDE, UPLOAD_IMAGE_BYTES
                 )
                 if picture is None:
-                    raise HTTPException(400, "This photo couldn't be read. Send a JPEG or PNG photo.")
+                    raise refusals.Refused(
+                        400,
+                        i18n.text("phone.photo_unreadable", "This photo couldn't be read. Send a JPEG or PNG photo."),
+                    )
             return dict(upload(thread, picture, device=upload_owner(found)))
 
         payload = {"thread": thread, "sha256": hashlib.sha256(data).hexdigest()}
@@ -3321,15 +3457,27 @@ def create_remote_app(
             # PHONEEDIT (1.1.72): the phone's edit says files "keep" (the files stay as OpenCode left them, as the PC's
             # Keep files) with confirm; undoing them while editing (it may delete what OpenCode made) stays on the PC.
             if data.get("files") == "undo":
-                raise HTTPException(409, "Undo OpenCode's file changes while editing on the PC. Here, edit with Keep files.")
-            raise HTTPException(409, "Edit a Code message on the PC, where you can also undo its file changes.")
+                raise refusals.Refused(
+                    409,
+                    i18n.text(
+                        "error.undo_on_pc",
+                        "OpenCode's file changes can only be undone on your computer. Here, choose to keep the files.",
+                    ),
+                )
+            raise refusals.Refused(
+                409,
+                i18n.text(
+                    "error.edit_on_pc",
+                    "Edit this message on your computer, where its file changes can be undone too.",
+                ),
+            )
         event, text = data.get("event"), data.get("text")
         if (
             type(event) is not int
             or not isinstance(text, str)
             or not 1 <= len(text.strip()) <= 8000
         ):
-            raise HTTPException(400, "Choose a message and write 1-8000 characters")
+            raise refusals.Refused(400, i18n.text("phone.edit_length", "Write a message of up to 8,000 characters."))
         if coded:
             code_edit = operation("code_edit")
 
@@ -3403,9 +3551,12 @@ def create_remote_app(
                 after = []
             replies = [item["id"] for item in after if item["kind"] == "assistant"]
             if (replies[-1] if replies else None) != seen:
-                raise RemoteError(
+                raise remote_access.refused(
                     409,
-                    "This conversation changed on your computer. Look at the latest reply first.",
+                    i18n.text(
+                        "phone.chat_changed",
+                        "This conversation changed on your computer. Look at the latest reply first.",
+                    ),
                     "changed",
                 )
         go = operation("generate_reply")
@@ -3459,12 +3610,6 @@ def create_remote_app(
         accept, index, base = parsed
 
         async def operation() -> dict[str, Any]:
-            from bot_shell import approval_modes
-
-            # A program's conversation: its suggestions are reviewed on the PC, like its other
-            # approvals (review 2026-10-01). 1.1.10 keeps this for the canvas only.
-            if approval_modes.program_conversation(store, thread):
-                raise RemoteError(403, PROGRAM_PC_ONLY, "pc_only")
             record = canvas.review(store, thread, proposal[:40], accept, index, base)
             return {"revision": record["revision"]}
 
@@ -3516,7 +3661,10 @@ def create_remote_app(
         if state == locks.FREE:
             return JSONResponse({"locked": False, "open": True})
         if view is None:  # No host view (a PC still starting): nothing can open here yet.
-            raise RemoteError(409, "Foldmate on the PC is still starting. Try again in a moment.")
+            raise remote_access.refused(
+                409,
+                i18n.text("phone.pc_starting", "Foldmate on the PC is still starting. Try again in a moment."),
+            )
         try:
             opened = await asyncio.to_thread(view.open_for_device, str(found["id"]), thread, data.get("password"))
         except locks.TooManyTries as exc:
@@ -3659,7 +3807,13 @@ def create_remote_app(
                 made_files.made_image, store, thread, event, index
             )
         except OSError:  # Removed or locked since the turn: as on the PC, not a server error.
-            raise HTTPException(409, "That picture can't be read now") from None
+            raise refusals.Refused(
+                409,
+                i18n.text(
+                    "phone.picture_gone",
+                    "That picture can't be opened: its file was removed or another program is using it.",
+                ),
+            ) from None
         return Response(
             data,
             media_type=media,
@@ -3684,7 +3838,10 @@ def create_remote_app(
         thread_for(found, thread)
         service = documents.ACTIVE
         if service is None or getattr(service, "store", None) is not store:
-            raise RemoteError(409, "Documents aren't available on this computer")
+            raise remote_access.refused(
+                409,
+                i18n.text("phone.documents_off", "Documents aren't available on this computer"),
+            )
         # A bot's knowledge files stay on the PC: the phone's "Read documents" covers attachments.
         return await asyncio.to_thread(
             functools.partial(service.passage, knowledge=False), thread, event, index, spot
@@ -3699,13 +3856,13 @@ def create_remote_app(
                 if door.still_open(near):
                     return None
                 if door is relay:
-                    return refusal(403, "The account connection is off on the PC.", "relay_off")
-                return refusal(403, "The same Wi-Fi connection is off on the PC.", "lan_off")
+                    return refusal(403, RELAY_OFF, "relay_off")
+                return refusal(403, LAN_OFF, "lan_off")
             address = link.address if link is not None else None
             if not isinstance(address, str) or not ONION.fullmatch(address):
-                return refusal(403, "The private link is off on the PC.", "link_off")
+                return refusal(403, LINK_OFF, "link_off")
             return None
-        return None if remote.enabled else refusal(403, "Remote access is turned off on the PC.", "remote_off")
+        return None if remote.enabled else refusal(403, REMOTE_OFF, "remote_off")
 
     # 1.1.8, the owner's OK (remote_control.py): the long poll, the per-chat controls, models and
     # the phone's own chat on this PC's model.
@@ -3732,9 +3889,70 @@ def create_remote_app(
         from bot_shell import relay_link
 
         relay_link.install(app, relay, device=device)
+    # 1.1.77 (TEXTBAR, screen_work.py): one line over the screen starts, steers or continues the AI's work on it.
+    def text_bar() -> remote_screen.TextBar | None:
+        screen = getattr(ops, "screen", None)
+        if screen is None or not hasattr(ops, "turn_state"):
+            return None
+        from bot_shell import screen_work
+
+        def reason(call: str) -> str:
+            with store.db() as db:
+                row = db.execute(
+                    "SELECT json_extract(args,'$.reason') FROM calls WHERE id=? AND tool=?", (call, remote_screen.HAND_OVER)
+                ).fetchone()
+            return str(row[0]) if row is not None and isinstance(row[0], str) else ""
+
+        work = screen_work.ScreenWork(
+            store,
+            turn=ops.turn_state,
+            cards=lambda thread: approval_cards(thread, operation("approval_ids")(thread)),
+            reason=reason,
+            waits=lambda: set(ops.desktop_phone_waits()),
+            held=lambda: screen.control is not None,
+            person=lambda: screen.here is not None,
+            wake=screen.wake_viewers,
+        )
+        ops.listen_steps(work.step)
+
+        def bots(found: dict[str, Any]) -> list[str]:
+            """This phone's bots for ordinary work, the one used last first: no companion, no Code project."""
+            kinds, seen = workspaces.bot_kinds(store), dict.fromkeys(str(row["bot_id"]) for row in phone_threads(found))
+            return [
+                bot
+                for bot in dict.fromkeys([*seen, *(str(row["id"]) for row in ops.bots())])
+                if bot in found["bots"] and kinds.get(bot, "chat") == "chat" and characters.voice_of(store, bot) is None
+            ]
+
+        def say(found: dict[str, Any], thread: str, text: str) -> dict[str, Any]:
+            """The phone's own send; with desktop control lent to the turn where the bot has none and the phone may."""
+            lend = "screen_control" in found["capabilities"] and not ops.may_use_desktop(str(store.thread(thread)["bot_id"]))
+            if lend:
+                ops.lend_desktop(thread, True)
+            try:
+                return send(thread, text, None, None, {"on_screen": True}, upload_owner(found))
+            except BaseException:
+                if lend:
+                    ops.lend_desktop(thread, False)
+                raise
+
+        def may(device_id: str, capability: str) -> bool:
+            held = remote.data["devices"].get(device_id)
+            return isinstance(held, dict) and capability in (held.get("capabilities") or [])
+
+        return remote_screen.TextBar(work, ops, once=once, send=say, bots=bots, may=may, sees=seen_open)
+
+    def seen_open(found: dict[str, Any], thread: str) -> bool:
+        """Whether this phone may read a conversation now, without touching a lock's idle clock (a stream asks)."""
+        try:
+            thread_for(found, thread, closed_ok=True)
+        except StateError:
+            return False
+        return chat_state(found, thread) not in SHUT
+
     # 1.1.8 (W542): this PC's screen, seen and used from the phone (remote_screen.py).
     remote_screen.install(
-        app, remote, ops, device=device, thread_for=thread_for, on_phone=on_phone, body=body
+        app, remote, ops, device=device, thread_for=thread_for, phone_threads=phone_threads, body=body, text_bar=text_bar()
     )
     # 1.1.10 (W571): this PC's sound for the phone watching it (screen_audio.py).
     from bot_shell import screen_audio
@@ -3860,7 +4078,7 @@ def install_desktop(
         lockdown.refuse("phone")
         if not gateway.running:
             if not remote.enabled:
-                raise StateError("Turn on remote access first")
+                raise i18n.error(StateError, "remote.needs_remote", "Turn on remote access first")
             await gateway.start(phone_app)
         return remote.create_offer()
 
@@ -4085,6 +4303,8 @@ def install_private_link(
             "listener": f"127.0.0.1:{listener.port}",
             "running": listener.running,
             "tor_installed": bool(tor is not None and (Path(tor) / "tor.exe").is_file()),
+            # 1.1.77: the bytes of the newer Tor this version pins, while the link runs on an earlier one; else None.
+            "tor_update": tor_bundle.SIZE if state == "on" and getattr(link, "pins", None) in tor_bundle.EARLIER else None,
             # Single onion mode (W575): the setting (None while it isn't offered: no switch), and
             # the mode the running Tor has (None while off or before the service is added).
             "faster": faster() if private_link.SHOW_SINGLE else None,
@@ -4112,10 +4332,9 @@ def install_private_link(
         for a link a failure turned off (off, with an error) while Keep the private link on is
         set: never after the person's own Off (no error), in lockdown, while Tor downloads, after
         an error a try can't fix (Tor not installed or not matching its pins, an unreadable saved
-        address), without tor.exe, or after LINK_RETRY_SECONDS' tries in a row."""
+        address), or without tor.exe."""
         status = link.status()
         error, failed = status.get("error"), getattr(link, "failed_at", None)
-        tries = retry["tries"]
         if (
             not keep_on()
             or lockdown.active()
@@ -4123,7 +4342,6 @@ def install_private_link(
             or not error
             or error in private_link.LASTING
             or type(failed) not in {int, float}
-            or tries >= len(LINK_RETRY_SECONDS)
             or download["percent"] is not None
         ):
             return None
@@ -4131,7 +4349,8 @@ def install_private_link(
         if tor is not None and not (Path(tor) / private_link.TOR).is_file():
             return None
         since = failed if retry["last"] is None else max(failed, retry["last"])
-        return max(0.0, since + LINK_RETRY_SECONDS[tries] - link_clock())
+        delay = LINK_RETRY_SECONDS[min(retry["tries"], len(LINK_RETRY_SECONDS) - 1)]
+        return max(0.0, since + delay - link_clock())
 
     async def heal() -> float | None:
         """C3, from the host's keeper (web.py keep_phone_listener): a kept link a failure turned
@@ -4167,6 +4386,14 @@ def install_private_link(
     switching = asyncio.Lock()  # One on, off or new at a time.
     app.state.private_link_switching = switching  # stop_private_link waits for it too.
 
+    def stop_fetch() -> None:
+        """Tor's download, when one is running, ends now: the "on" waiting for it ends too, and frees the switch."""
+        fetching = download["task"]
+        if fetching is not None and not fetching.done():
+            fetching.cancel()
+
+    app.state.private_link_stop_fetch = stop_fetch
+
     @app.get("/api/remote/private-link")
     async def private_link_view(request: Request) -> dict[str, Any]:
         authorize(request)
@@ -4181,15 +4408,20 @@ def install_private_link(
         authorize(request)
         data = await body(request)
         action = data.get("action")
-        if set(data) != {"action"} or action not in {"on", "off", "new"}:
+        if set(data) != {"action"} or action not in {"on", "off", "new", "update"}:
             raise HTTPException(400, "Choose on, off or a new address")
-        fetching = download["task"]
-        if action == "off" and fetching is not None and not fetching.done():
-            fetching.cancel()  # The "on" waiting for it ends, and frees the switch.
+        if action == "off":
+            stop_fetch()
         async with switching:
             retry_reset()  # C3: the person's own switch.
             if action == "on":
                 await turn_on()
+            elif action == "update":
+                if link_view()["tor_update"] is not None:  # The running tor.exe can't be replaced: off, then on with the new one.
+                    await doors_ended()
+                    await end_link(link, listener)
+                    if failed := await turn_on():
+                        raise StateError(failed)  # Said, with the link back on as it was.
             elif action == "off":
                 await doors_ended()  # W555: the doors and their connections close now.
                 await end_link(link, listener)
@@ -4201,41 +4433,36 @@ def install_private_link(
                 await link.new_address()
         return link_view()
 
-    async def turn_on(download_tor: bool = True) -> None:
+    async def turn_on(download_tor: bool = True) -> str | None:
         """The link on (the panel's switch, Keep the private link on, and the start at launch): Tor (fetched on the
         first start when ``download_tor``), the loopback listener, then the onion service. The caller holds
-        ``switching``."""
-        lockdown.refuse("phone")  # Local-only lockdown: the link stays off.
-        tor = getattr(link, "tor", None)
-        if tor is not None and not await asyncio.to_thread(tor_bundle.installed, Path(tor)):
-            if not download_tor:
-                raise StateError("Tor isn't installed yet, so the private link stays off.")
-            # The first start: the pinned Tor Expert Bundle, fetched once and checked
-            # against its pins before anything is kept (bot_shell/tor_bundle.py). The
-            # panel's refresh shows "downloading" and the percent meanwhile.
-            def downloaded(percent: int) -> None:
-                download["percent"] = percent
+        ``switching``.
 
-            download["percent"], download["seconds"] = 0, None
-            fetching = asyncio.ensure_future(
-                tor_bundle.fetch(Path(tor), progress=downloaded)
-            )
-            download["task"] = fetching
-            began = time.monotonic()
-            try:
-                await fetching
-                download["seconds"] = round(time.monotonic() - began, 2)
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if not fetching.cancelled() or (current and current.cancelling()):
-                    raise  # This request itself was cancelled.
-                raise StateError(
-                    "Tor's download was stopped, so the private link stays off."
-                ) from None
-            except OSError as exc:
-                raise StateError(str(exc)) from None
-            finally:
-                download["percent"] = download["task"] = None
+        1.1.77: a Foldmate update can pin a newer Tor than the one in place. The person's own switch fetches it. At
+        launch nothing is fetched: the link starts with the one it has, checked against its own pins, so a phone away
+        from home still gets through, and Remote offers the newer one. The same when it can't be fetched; why is
+        returned then."""
+        lockdown.refuse("phone")  # Local-only lockdown: the link stays off.
+        tor, failed = getattr(link, "tor", None), None
+        if tor is not None and not await asyncio.to_thread(tor_bundle.installed, Path(tor)):
+            pins = await asyncio.to_thread(tor_bundle.earlier, Path(tor))
+            if pins is None and not download_tor:
+                raise i18n.error(
+                    StateError,
+                    "remote.tor_missing",
+                    "Tor isn't installed yet, so the private link stays off.",
+                )
+            if download_tor:
+                try:
+                    await fetch_tor(Path(tor))
+                    pins = tor_bundle.FILES
+                except OSError as exc:
+                    failed = str(exc)
+                    if pins is None:
+                        raise StateError(failed) from None
+            link.pins = pins
+        elif tor is not None:
+            link.pins = tor_bundle.FILES  # A stopped download can still have finished installing: not the earlier pins.
         # The listener first, so Tor's first connection finds it; loopback only.
         await listener.start(onion_app)
         link.single = faster()  # W575: the mode this start uses.
@@ -4248,6 +4475,34 @@ def install_private_link(
         for door in doors:
             door.link_wanted = True  # W555: the doors serve while Tor starts.
             door.wake()  # W543, RELAY: their switches on, the doors follow the link.
+        return failed
+
+    async def fetch_tor(tor: Path) -> None:
+        """The pinned Tor Expert Bundle, checked against its pins before anything is kept (bot_shell/tor_bundle.py).
+        The panel's refresh shows "downloading" and the percent meanwhile; Off stops it (StateError). Raises OSError
+        when it couldn't be fetched."""
+
+        def downloaded(percent: int) -> None:
+            download["percent"] = percent
+
+        download["percent"], download["seconds"] = 0, None
+        fetching = asyncio.ensure_future(tor_bundle.fetch(tor, progress=downloaded))
+        download["task"] = fetching
+        began = time.monotonic()
+        try:
+            await fetching
+            download["seconds"] = round(time.monotonic() - began, 2)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not fetching.cancelled() or (current and current.cancelling()):
+                raise  # This request itself was cancelled.
+            raise i18n.error(
+                StateError,
+                "remote.tor_stopped",
+                "Tor's download was stopped, so the private link stays off.",
+            ) from None
+        finally:
+            download["percent"] = download["task"] = None
 
     @app.post("/api/remote/private-link/keep")
     async def private_link_keep(request: Request) -> dict[str, Any]:
@@ -4279,39 +4534,13 @@ def install_private_link(
 
     app.state.private_link_autostart = autostart
 
-    @app.post("/api/remote/private-link/faster")
-    async def private_link_faster(request: Request) -> dict[str, Any]:
-        """Single onion mode on or off (W575; PC-only, no switch in 1.1.10). Saved at once; with
-        the link on or starting in the other mode, only its Tor restarts (the listener, the Wi-Fi
-        door and the phones' pairings stay): the same key, so the same address, and the panel
-        shows connecting and publishing as at any start. Off, it applies at the next start. While
-        it isn't offered (SHOW_SINGLE), the choice is kept and nothing changes."""
-        authorize(request)
-        data = await body(request)
-        if set(data) != {"on"} or type(data["on"]) is not bool:
-            raise HTTPException(400, "Choose single onion mode on or off")
-        async with switching:
-            with remote.lock:
-                remote.data["single_onion"] = data["on"]
-                remote.save()
-            wanted = faster()
-            moving = link.status().get("state") in {"starting", "on"}
-            if moving and getattr(link, "single", None) is not wanted and listener.running:
-                await link.stop()
-                link.single = wanted
-                try:
-                    link.begin(listener.port)
-                except OSError as exc:
-                    raise StateError(str(exc)) from None
-        return link_view()
-
     @app.post("/api/remote/private-link/pairing")
     async def private_link_pairing(request: Request) -> dict[str, Any]:
         authorize(request)
         lockdown.refuse("phone")
         address = link.address
         if address is None or not listener.running:
-            raise StateError("Turn on the private link first")
+            raise i18n.error(StateError, "remote.private_link_first", "Turn on the private link first")
         offer = remote.create_offer("onion", address)
         return offer | {"address": address}
 
@@ -4319,7 +4548,8 @@ def install_private_link(
 async def stop_private_link(app: Any) -> None:
     """Lock & stop, Exit and the host's shutdown: Tor and the onion service end, then its
     listener. It waits for a switch the panel has in progress, so one landing mid-"on" can't race
-    the listener's start (Inspector's D). Safe to call again, and on a host without a private
+    the listener's start (Inspector's D). A Tor download in progress ends first (1.1.77), so
+    Exit never waits for it. Safe to call again, and on a host without a private
     link."""
     state = getattr(app, "state", None)
     # W543, RELAY: the same Wi-Fi door and the relay door in front of the link end first.
@@ -4333,6 +4563,9 @@ async def stop_private_link(app: Any) -> None:
     pair = getattr(state, "private_link", None)
     if not pair:
         return
+    stop_fetch = getattr(state, "private_link_stop_fetch", None)
+    if callable(stop_fetch):
+        stop_fetch()
     switching = getattr(state, "private_link_switching", None)
     async with switching if switching is not None else contextlib.nullcontext():
         await end_link(*pair)

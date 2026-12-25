@@ -50,7 +50,7 @@ from bot_shell import (
     wallet_site,
 )
 from bot_shell.store import StateError
-from bot_shell.wallet import WalletError, WalletLocked, WalletPhraseNeeded
+from bot_shell.wallet import WalletError, WalletLocked, WalletPhraseNeeded, WalletRecovering
 
 MAX_ROWS = 8
 QUERY_LIMIT = 100
@@ -67,6 +67,10 @@ CODES = {
     wallet.IDLE_LOCKED: "wallet_locked",
     wallet.NO_ITEM: "wallet_expired",
     wallet.NO_PHRASE: "wallet_failed",
+    # The file itself: no passphrase helps, so the panel sends the person to the Wallet's page.
+    wallet.CORRUPT: "wallet_unreadable",
+    wallet.UNREADABLE: "wallet_unreadable",
+    wallet.WINDOWS: "wallet_unreadable",
     "This item has no value for that field.": "wallet_no_value",
     wallet_clipboard.BUSY: "clipboard_busy",
     wallet_clipboard.FAILED: "clipboard_failed",
@@ -94,6 +98,8 @@ def coded(exc: StateError) -> QuickError:
         return QuickError("wallet_passphrase")
     if isinstance(exc, WalletLocked):
         return QuickError("wallet_locked")
+    if isinstance(exc, WalletRecovering):
+        return QuickError("wallet_recovering")  # Opened with its recovery key: the new passphrase comes first.
     said = str(exc)
     waited = WAIT.fullmatch(said)
     if waited:
@@ -316,7 +322,7 @@ class QuickAccess:
         handle = quick.handle(row)
         try:
             if field_name in ("password", "totp_code") and passphrase:
-                self.wallet.confirm_passphrase(passphrase)
+                await asyncio.to_thread(self.wallet.confirm_passphrase, passphrase)
             secret = self.wallet.secret_for(handle, field_name, purpose="copy")
             await asyncio.to_thread(self.keeper.copy, secret)
         except StateError as exc:
@@ -403,7 +409,7 @@ def install(
         data = await body(request)
         try:
             _identifier, quick = popup(data)
-            quick_access.unlock(data.get("passphrase"))
+            await asyncio.to_thread(quick_access.unlock, data.get("passphrase"))
             return JSONResponse(quick_access.view(quick, ""))
         except QuickError as exc:
             return exc.answer()

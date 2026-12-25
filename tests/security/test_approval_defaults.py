@@ -207,16 +207,19 @@ def test_an_automations_or_a_programs_conversation_never_sets_it(store, marker):
             json={"mode": "full", "confirm": True},
             headers=headers,
         )
-        assert refused.status_code >= 400 and default(client, bot) == "full"
-        # Ask is accepted there (it always asks) but doesn't clear the person's default.
+        # An automation's conversation takes the person's pick (the owner, 2026-12-22, few safeguards): for itself only.
+        taken = marker == "automation-thread:"
+        assert (refused.status_code == 200) is taken and default(client, bot) == "full"
+        assert approval_modes.mode(store, theirs) == ("full" if taken else "ask")
+        # Ask is accepted there but doesn't clear the person's default.
         assert (
             client.post(
                 f"/api/threads/{theirs}/approval-mode", json={"mode": "ask"}, headers=headers
             ).status_code
             == 200
         )
-        assert default(client, bot) == "full"
-        assert approval_modes.inherit(store, theirs) == "ask"  # Nor does it start from it.
+        assert default(client, bot) == "full" and approval_modes.mode(store, theirs) == "ask"
+        assert taken or approval_modes.inherit(store, theirs) == "ask"  # Nor does it start from it.
 
 
 def test_a_chat_started_from_the_phone_starts_at_ask_and_the_phone_never_sets_a_default(tmp_path):
@@ -311,13 +314,16 @@ def test_only_the_pc_routes_write_a_mode_or_a_default():
     assert callers("set_from_phone") == {("bot_shell/web.py", "create_app")}
     # A new chat on the PC, or the person's Duplicate of one (batch 263), or Assist's Continue in
     # Foldmate (batch 289; its /api/assist routes are the PC's, never the phone's), or the Lens's
-    # Continue and Do on this page (spec-lens.md; /api/lens is the PC's overlay only): all
-    # start as new chats with the bot's own default.
+    # Continue and Do on this page (spec-lens.md; /api/lens is the PC's overlay only), or a transcript's Summary
+    # (1.1.77; its route is the PC's): all start as new chats with the bot's own default. And, since 1.1.77, the text bar
+    # over the screen on a phone that may approve, while phones may follow a chat's mode (tests/security/test_text_bar_1177.py).
     assert callers("inherit") == {
         ("bot_shell/web.py", "create_app.new_thread"),
         ("bot_shell/chat_web.py", "install.duplicate_thread"),
         ("bot_shell/web.py", "create_app.assist_thread"),
         ("bot_shell/web.py", "create_app.lens_thread"),
+        ("bot_shell/web.py", "create_app.summary_beside"),
+        ("bot_shell/web.py", "create_app.screen_thread"),
     }
     assert callers("branched") == {("bot_shell/chat_web.py", "install.branch_thread")}
 
@@ -465,10 +471,8 @@ async def test_full_access_runs_a_writable_contained_program_after_web_content(
     web_read(store, thread)  # This turn reads a web page.
     assert approval_modes.allows_tool(store, thread, changes, "mcp", args) == "Full access"
     assert approval_modes.risk(thread, changes, args) is None
-    approval_modes.set_mode(store, thread, "auto")  # Approve for me still names it on the card.
-    assert "read web content" in (approval_modes.risk(thread, changes, args) or "")
-    found = approval_modes.reason(thread, changes, args)  # Its key, for the page's language.
-    assert found is not None and found.key == "risk.program_web"
+    approval_modes.set_mode(store, thread, "auto")  # Nor a reason of its own on the card (the owner, 2026-12-22).
+    assert approval_modes.risk(thread, changes, args) is None
     approval_modes.set_mode(store, thread, "full")
     # A tool the server declares read-only, and a program that can't change its folder, go on.
     assert approval_modes.allows_tool(store, thread, reads, "mcp", args) == "Full access"

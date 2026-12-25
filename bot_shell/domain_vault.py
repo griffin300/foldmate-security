@@ -9,11 +9,11 @@ from typing import Any
 
 from app.domains.policy import bounded
 from bot_shell.profiles import safe_path
-from bot_shell.secure_store import atomic_write, dpapi
+from bot_shell.secure_store import atomic_write, dpapi, read_sealed
 from bot_shell.store import StateError
 
 MAGIC = b"PRM-DOMAIN-VAULT-1\x00"
-LIMIT = 2 * 1024 * 1024
+LIMIT = 16 * 1024 * 1024  # 1.1.77: a few big servers' tool lists passed 2 MB, and Save said the data was too large.
 FILE = "connections.dpapi"
 # Outlook and Gmail (W560, mail_accounts.py) live in a file of their own beside it, with its own
 # mark: a Foldmate that doesn't know mail connections never reads them, so going back to one keeps
@@ -36,15 +36,10 @@ class Vault:
 
     def read(self) -> dict[str, Any]:
         path = safe_path(self.root, self.name)
-        if not path.exists():
-            return {}
         try:
-            if path.stat().st_size > LIMIT + 16384:
-                raise ValueError
-            plain = self.protect(path.read_bytes(), decrypt=True)
-            if not plain.startswith(self.magic):
-                raise ValueError
-            value = json.loads(plain[len(self.magic) :])
+            value = read_sealed(path, self.magic, self.protect, LIMIT + 16384)
+            if value is None:  # None yet, or a damaged one, set aside: every connection was off for good.
+                return {}
             bounded(value, LIMIT)
             if not isinstance(value, dict) or set(value) != {"version", "connections"}:
                 raise ValueError

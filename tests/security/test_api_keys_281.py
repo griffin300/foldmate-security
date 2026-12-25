@@ -341,17 +341,18 @@ async def test_a_conversation_past_the_first_thousand_still_opens_for_its_own_ke
     store, _, _, _, _ = state(tmp_path)
     store.create_bot("Helper", "", None, set())
     chats = service(store, Host(store))
-    with store.db() as db:  # 1,000 older ones first, in insertion and in key order ("!" < "0").
-        for n in range(1000):
-            db.execute(
-                "INSERT INTO shell_meta VALUES (?,?)",
-                (native_chat.MARK + f"!{n:04d}", json.dumps({"created": 1.0, "key": "aaaa0001"})),
-            )
     owner = api_keys.Caller("aaaa0001", "A", frozenset({"chat"}))
     token = api_keys.CURRENT.set(owner)
     try:
         started = await chats.chat({"bot": "Helper", "message": "Hi", "wait_seconds": 0})
         thread = started["conversation"]
+        assert thread in chats.threads(mine=True)
+        with store.db() as db:  # 1,000 newer ones, in insertion and in key order ("!" < "0").
+            for n in range(1000):
+                db.execute(
+                    "INSERT INTO shell_meta VALUES (?,?)",
+                    (native_chat.MARK + f"!{n:04d}", json.dumps({"created": 1.0, "key": "aaaa0001"})),
+                )
         assert thread not in chats.threads(mine=True)  # Past what the listing reads.
         assert (await chats.conversation({"conversation": thread}))["conversation"] == thread
         api_keys.CURRENT.set(api_keys.PANEL)

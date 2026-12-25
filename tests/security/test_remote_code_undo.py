@@ -70,7 +70,8 @@ def phone_for(tmp_path, *, files):
         recovery_busy=lambda: False,
         track=nullcontext,
         bots=lambda: [{"id": bot, "name": "Coder"}],
-        threads=lambda: [],
+        threads=lambda rows=None: [],
+        bot_threads=lambda bots: [],
         thread_data=lambda thread, after: {
             "busy": False,
             "coding_approvals": [],
@@ -210,7 +211,7 @@ def test_the_phone_restores_only_what_it_was_shown_and_names_itself(tmp_path):
             again = await http.post(path, content=body, headers=ok_headers)
             assert again.json()["repeated"] is True and again.json()["counts"] == {"restored": 1}
             [notice] = notices(case)
-            assert notice["text"].startswith("Undid this turn's OpenCode changes: restored 1 file.")
+            assert notice["text"].startswith("Undid this reply's OpenCode changes: restored 1 file.")
             assert notice["text"].endswith("Done from the paired phone “Test phone”.")
             assert notice["remote"] is True and notice["code_undo"] == case.event
 
@@ -227,25 +228,32 @@ def test_the_phone_restores_only_what_it_was_shown_and_names_itself(tmp_path):
     case.store.close()
 
 
-def test_an_undo_that_would_delete_a_file_is_done_on_the_pc(tmp_path):
+def test_an_undo_that_deletes_what_the_turn_made_is_done_from_the_phone(tmp_path):
+    """The owner, 2026-12-22 (few safeguards): it had to be done on the PC, which the person had left."""
     case = phone_for(tmp_path, files=[("a.txt", b"alpha", b"ALPHA"), ("new.txt", None, b"new")])
     path = f"/api/threads/{case.thread}/code-undo/{case.event}"
 
     async def run():
         async with client(case) as http:
             review = (await http.get(path)).json()
-            assert review["pc_only"] == "delete" and "version" not in review
+            assert review["pc_only"] is None
             assert [f["code"] for f in review["files"]] == ["restore", "created"]
-            refused = await http.post(
+            forged = await http.post(
                 path,
                 content=json.dumps({"confirm": True, "version": "anything"}),
                 headers=await headers(http, "undo-0101-delete"),
             )
-            assert refused.status_code == 403 and refused.json()["code"] == "pc_only"
+            assert forged.status_code == 409 and (case.root / "new.txt").read_bytes() == b"new"
+            done = await http.post(
+                path,
+                content=json.dumps({"confirm": True, "version": review["version"]}),
+                headers=await headers(http, "undo-0102-delete"),
+            )
+            assert done.status_code == 200 and done.json()["counts"] == {"restored": 1, "deleted": 1}
 
     asyncio.run(run())
-    assert (case.root / "new.txt").read_bytes() == b"new"
-    assert (case.root / "a.txt").read_bytes() == b"ALPHA"  # Nothing half-undone.
+    assert not (case.root / "new.txt").exists()
+    assert (case.root / "a.txt").read_bytes() == b"alpha"
     case.store.close()
 
 
@@ -280,7 +288,7 @@ def test_hidden_characters_are_named_and_no_pc_path_reaches_the_phone(tmp_path, 
     case.store.close()
 
 
-def test_a_programs_conversation_is_undone_on_the_pc(tmp_path):
+def test_a_programs_conversation_is_undone_from_the_phone_too(tmp_path):
     case = phone_for(tmp_path, files=[("a.txt", b"alpha", b"ALPHA")])
     with case.store.db() as db:
         db.execute("INSERT INTO shell_meta VALUES (?,?)", ("api-thread:" + case.thread, "{}"))
@@ -289,7 +297,7 @@ def test_a_programs_conversation_is_undone_on_the_pc(tmp_path):
         async with client(case) as http:
             path = f"/api/threads/{case.thread}/code-undo/{case.event}"
             review = (await http.get(path)).json()
-            assert review["pc_only"] == "program" and "version" not in review
+            assert review["pc_only"] is None and review["version"]  # The person's own phone (2026-12-22).
 
     asyncio.run(run())
     case.store.close()

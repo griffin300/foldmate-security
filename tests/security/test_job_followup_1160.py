@@ -46,7 +46,7 @@ def said(store, thread, kind):
     return [json.loads(row["body"]) for row in rows]
 
 
-def wait_for(check, seconds=10.0):
+def wait_for(check, seconds=60.0):  # A busy PC needed more than 10 s for a turn (12-22).
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if check():

@@ -35,7 +35,7 @@ from tests.security.test_team_brief_06 import NOW, agent, pending_call
 
 PASSWORD = "synthetic model words"  # noqa: S105 -- a synthetic test value
 SECRET = "OTHER-SECRET"  # noqa: S105 -- a canary, not a secret
-SHUT = "That chat is locked. Open it with the lock password first."
+SHUT = "That chat is locked. Open it with the password for your chats first."
 
 
 def make(store, bot, title: str, text: str = SECRET) -> str:
@@ -195,7 +195,7 @@ def test_deleting_a_bot_with_closed_locked_chats_waits_until_they_are_opened(tmp
     with TestClient(app, base_url=ORIGIN) as client:
         headers = storage_unlock(client)
         refused = client.post(f"/api/bots/{bot}/delete", json=body, headers=headers)
-        assert refused.status_code == 409 and "3 locked chat(s)" in refused.text
+        assert refused.status_code == 409 and "locked chats (3)" in refused.text
         assert store.thread(own)["bot_id"] == bot and store.thread(inside)["bot_id"] == bot
         view.open_chat(own, PASSWORD)
         view.open_folder(folder, PASSWORD)

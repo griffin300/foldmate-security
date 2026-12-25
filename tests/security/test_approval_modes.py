@@ -87,7 +87,7 @@ def test_mode_rules_for_coding_and_browser():
 
     for value, edit, delete, navigate, form in [
         ("ask", None, None, None, None),
-        ("auto", "Approve for me", None, None, None),
+        ("auto", "Approve for me", "Approve for me", None, None),  # A deletion as an edit is (2026-12-22): `rm` ran already.
         ("full", "Full access", "Full access", "Full access", None),
     ]:
         original = approval_modes.mode, approval_modes.phone_turn
@@ -97,7 +97,7 @@ def test_mode_rules_for_coding_and_browser():
             assert approval_modes.allows_coding(None, "t", "edit") == edit
             assert approval_modes.allows_coding(None, "t", "execute") == edit
             assert approval_modes.allows_coding(None, "t", "delete") == delete
-            assert approval_modes.allows_coding(None, "t", "network") is None
+            assert approval_modes.allows_coding(None, "t", "network") == ("Full access" if value == "full" else None)
             assert approval_modes.allows_browser(None, "t", "navigate") == navigate
             assert approval_modes.allows_browser(None, "t", "submit_form") == form
             # The owner, 2026-12-05: in Full access only payments ask; a private form still does.
